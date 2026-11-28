@@ -372,10 +372,12 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
     if !editing(app) {
         return image_tool_presentation(app);
     }
-    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Freehand) {
+    if let Some(tool) = app.tool.as_ref().filter(|t| crate::grease_pencil::is_tool(t.kind)) {
+        let (title, icon) =
+            if tool.kind == crate::tools::Kind::InkErase { ("cmd.sketch.erase_ink", "delete") } else { ("cmd.sketch.grease_pencil", "spline") };
         return Some(crate::panel_runtime::PanelPresentation {
-            title: app.tr("cmd.sketch.grease_pencil").into(),
-            icon: "spline".into(),
+            title: app.tr(title).into(),
+            icon: icon.into(),
             status: None,
             attention: false,
             actions: Vec::new(),
@@ -410,25 +412,26 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    let width_range = crate::grease_pencil::width_range(app);
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Freehand) {
-        use solidcraft_engine::sketch::{MAX_INK_WIDTH, MIN_INK_WIDTH};
         let done = crate::ui_kit::scope(ui, |ui| {
             let top = ui.cursor().top();
-            ui.label(solidcraft_ui_text::tr("ui.width"));
-            let width = crate::ui_kit::slider(
-                ui,
-                &mut tool.brush.width,
-                MIN_INK_WIDTH..=MAX_INK_WIDTH,
-                crate::ui_kit::Slider { step: Some(1.0), format: |value| format!("{value:.0} px"), ..Default::default() },
-            );
-            crate::panel_runtime::register_content_focus(ui.ctx(), &width);
-            crate::grease_pencil::color_picker(ui, &mut app.ink_color, &mut tool.brush.picking_color);
+            crate::grease_pencil::width_slider(ui, &mut tool.brush.diameter, width_range);
+            if let Some(color) = crate::grease_pencil::color_picker(ui, app.ink_color, &mut tool.brush.picking_color) {
+                app.ink_color = Some(color);
+            }
             let done = crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.grease_pencil.done"), crate::ui_kit::Button::Primary);
             crate::panel_runtime::register_content_focus(ui.ctx(), &done);
             crate::panel_runtime::report_content_extent(ui, top, done.rect.bottom() - top, false);
             done.clicked()
         });
         if done {
+            crate::tools::finish(app);
+        }
+        return;
+    }
+    if app.tool.as_ref().is_some_and(|tool| tool.kind == crate::tools::Kind::InkErase) {
+        if crate::ui_kit::button(ui, solidcraft_ui_text::tr("sketch.grease_pencil.done"), crate::ui_kit::Button::Primary).clicked() {
             crate::tools::finish(app);
         }
         return;

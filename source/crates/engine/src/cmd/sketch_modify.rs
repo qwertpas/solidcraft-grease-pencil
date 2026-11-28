@@ -4785,7 +4785,6 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
                     (None, None) => sk.add_drawn_wire_in(&fit, wire.space)?,
                 };
                 if let Some(copy) = sk.wires.last_mut() {
-                    copy.ink_width = wire.ink_width;
                     copy.ink_diameter = wire.ink_diameter;
                     copy.ink_color = wire.ink_color;
                 }

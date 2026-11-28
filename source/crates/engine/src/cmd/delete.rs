@@ -333,7 +333,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Sel::Profile { .. } => skip("a profile goes with its sketch".into()),
             Sel::ExternalSketchCurve { sketch, id }
-                if before.state().sketch(*sketch).is_some_and(|s| s.sketch.wires.iter().any(|w| w.id == *id && w.ink_width.is_some())) =>
+                if before.state().sketch(*sketch).is_some_and(|s| s.sketch.wires.iter().any(|w| w.id == *id && w.ink_diameter.is_some())) =>
             {
                 ink.entry(*sketch).or_default().push(id.clone());
             }
@@ -360,10 +360,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     for (sketch, entities) in ink.into_iter().filter(|(sketch, _)| !features.contains(sketch)) {
-        super::sketch::edit(s, &json!({"sketch": sketch}), cmd, false, |sk, _| {
-            sk.remove_wires(&entities);
-            Ok(())
-        })?;
+        super::sketch_3d::delete_ink(s, sketch, &entities)?;
         s.refresh();
         done = true;
     }

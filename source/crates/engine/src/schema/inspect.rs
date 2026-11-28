@@ -1520,9 +1520,7 @@ pub struct SketchWire {
     pub points: usize,
     pub start: Option<[f64; 3]>,
     pub end: Option<[f64; 3]>,
-    /// Grease Pencil brush width in screen points, when set.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ink_width: Option<f32>,
+    /// Grease Pencil diameter in millimetres, when set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ink_diameter: Option<f64>,
     /// Custom Grease Pencil sRGB color, when set.

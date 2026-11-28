@@ -394,9 +394,6 @@ fn default_keys(id: &str, shortcut: Option<&'static str>) -> Vec<&'static str> {
     if id == "edit.redo" {
         keys.push("Ctrl+Shift+Z");
     }
-    if id == crate::grease_pencil::COMMAND {
-        keys.push("G");
-    }
     keys
 }
 
@@ -438,9 +435,6 @@ pub(crate) enum Scope {
 }
 
 pub(crate) fn scope(id: &str) -> Scope {
-    if id == crate::grease_pencil::COMMAND {
-        return Scope::Model;
-    }
     if id.starts_with("render.") || matches!(id, "appearance.paint" | "appearance.pick_up") {
         return Scope::Render;
     }
@@ -484,15 +478,21 @@ pub fn command_for(app: &SolveApp, key: &str) -> Option<&'static str> {
             // Shared panel bindings run only in the host's late input path.
             solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_none()
                 && (scope(id) != Scope::Render || here == Scope::Render)
-                && (here != Scope::Render || scope(id) != Scope::Sketch)
+                && (here != Scope::Render
+                    || (scope(id) != Scope::Sketch && !matches!(*id, crate::grease_pencil::COMMAND | crate::grease_pencil::ERASE)))
+                && (*id != crate::grease_pencil::ERASE || here == Scope::Sketch)
                 && solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
         })
         .collect();
     // Saved custom keys must take precedence over a newly introduced default in the
     // same mode. Existing preferences may already bind M to a different sketch tool.
+    let ink = (crate::grease_pencil::editing(app) || here == Scope::Model)
+        .then(|| enabled.iter().find(|id| **id == crate::grease_pencil::COMMAND))
+        .flatten();
     let mine = enabled
         .iter()
         .find(|id| scope(id) == here && app.keymap.custom.get(**id).is_some_and(|keys| keys.iter().any(|binding| binding == key)))
+        .or(ink)
         .or_else(|| enabled.iter().find(|id| scope(id) == here));
     if app.preferences.sketch_keys_only && here != Scope::Render {
         mine.or_else(|| enabled.iter().find(|id| runs_everywhere(id))).copied()

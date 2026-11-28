@@ -262,7 +262,7 @@ pub use wire::arc_sweep;
 pub use wire::control_curve;
 pub use wire::control_polyline;
 pub use wire::fit_polyline;
-pub use wire::{DEFAULT_INK_WIDTH, MAX_FIT_POINTS, MAX_INK_WIDTH, MIN_INK_WIDTH, scaled_ink_width};
+pub use wire::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS};
 pub use wire_solve::Axis;
 pub use wire_solve::MAX_WIRE_LENGTH;
 pub use wire_solve::MAX_WIRE_ROWS;

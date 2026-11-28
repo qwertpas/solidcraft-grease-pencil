@@ -645,16 +645,8 @@ pub fn grid_far_reach(cam: &Camera, far: f64, c: Vec3, n: Vec3) -> f64 {
     (far - depth) / len
 }
 
-/// The display style of a Grease Pencil stroke.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ink {
-    pub width: f32,
-    pub diameter: Option<f64>,
-    pub color: Option<[u8; 3]>,
-}
-
-/// Sketch curves as world polylines with their colour, construction style and ink.
-pub fn sketch_lines(sk: &Sketch, plane: &Plane, active: bool, determined: &[bool]) -> Vec<(Vec<Vec3>, Rgb, bool, Option<Ink>)> {
+/// Sketch curves as world polylines with their colour.
+pub fn sketch_lines(sk: &Sketch, plane: &Plane, active: bool, determined: &[bool]) -> Vec<(Vec<Vec3>, Rgb, bool)> {
     sketch_lines_with_sampler(sk, plane, active, determined, world_curve_parts)
 }
 
@@ -675,7 +667,7 @@ pub fn sketch_lines_with_sampler(
     active: bool,
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
-) -> Vec<(Vec<Vec3>, Rgb, bool, Option<Ink>)> {
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
     sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
 }
 
@@ -687,7 +679,7 @@ fn sketch_lines_in(
     determined: &[bool],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
-) -> Vec<(Vec<Vec3>, Rgb, bool, Option<Ink>)> {
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
     let mut out = Vec::new();
     for (i, c) in sk.curves.iter().enumerate() {
         if c.spline_handle_of.is_some() {
@@ -712,31 +704,28 @@ fn sketch_lines_in(
             p.sketch
         };
         for part in sampler(sk, i, plane) {
-            out.push((part, col, c.construction || c.centerline, None));
+            out.push((part, col, c.construction || c.centerline));
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
     // curves to the corner, like construction geometry.
     for (_, ext) in sk.virtual_corners() {
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true, None));
+            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
     let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
-        let ink = w.ink_width.map(|width| Ink { width, diameter: w.ink_diameter, color: w.ink_color });
-        let col = if let Some([r, g, b]) = w.ink_color.filter(|_| ink.is_some()) {
-            Rgb(r, g, b)
-        } else if w.fit.is_empty() {
+        let col = if w.fit.is_empty() {
             p.sketch_projected
-        } else if active || w.ink_width.is_some() {
+        } else if active {
             p.sketch
         } else {
             p.sketch_done
         };
-        out.push((w.pts.clone(), col, false, ink));
+        out.push((w.pts.clone(), col, false));
     }
     out
 }
@@ -1148,14 +1137,14 @@ fn build_scene(
         if !sketch_shown(s, ss.feature) {
             continue;
         }
-        for (pts, col, cons, ink) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
-            sc.lines.push(SceneLine {
-                points: pts,
-                color: col,
-                alpha: 1.0,
-                width: ink.map_or(if cons { 1.0 } else { 1.6 }, |ink| f64::from(ink.width)),
-                on_top: active,
-            });
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
+            sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active });
+        }
+        for wire in &ss.sketch.wires {
+            if let Some(diameter) = wire.ink_diameter {
+                let color = wire.ink_color.map_or(p.sketch, |[r, g, b]| Rgb(r, g, b));
+                sc.lines.push(SceneLine { points: wire.pts.clone(), color, alpha: 1.0, width: (diameter * 8.0).clamp(0.5, 1024.0), on_top: false });
+            }
         }
     }
     Ok(sc)

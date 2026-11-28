@@ -1110,13 +1110,13 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             && app.tool.is_none()
             && app.dialog.is_none()
             && !crate::render_workspace::active(app)
-            && crate::sketch_view::active_sketch(app).is_none()
             && let Some(p) = hover.filter(|p| picking && rect.contains(*p))
         {
             let proj = projection(app, rect);
             if crate::grease_pencil::stroke_at(app, &proj, p).is_some()
-                || crate::occurrence_drag::grabbed_face(app, &proj, p)
-                    .is_some_and(|(body, _)| crate::occurrence_drag::placement_of(app, &body).is_some())
+                || (crate::sketch_view::active_sketch(app).is_none()
+                    && crate::occurrence_drag::grabbed_face(app, &proj, p)
+                        .is_some_and(|(body, _)| crate::occurrence_drag::placement_of(app, &body).is_some()))
             {
                 preset = None;
             }

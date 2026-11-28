@@ -15,7 +15,6 @@ fn wire(id: &str, pts: &[Vec3]) -> crate::wire::Wire {
         space: WireSpace::Component,
         link: None,
         fit: Vec::new(),
-        ink_width: None,
         ink_diameter: None,
         ink_color: None,
         arc: None,

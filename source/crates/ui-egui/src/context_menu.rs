@@ -270,6 +270,7 @@ pub struct MenuState {
     pub section_plane: Option<u64>,
     /// The face under the cursor when the viewport menu opened: Section View cuts on its plane.
     pub face: Option<Sel>,
+    ink_sketch: Option<u64>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -892,6 +893,16 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
     }
+    let ink = crate::grease_pencil::selected_strokes(app).is_some();
+    if ink {
+        v.push(cmd(app, crate::grease_pencil::SCALE, "Scale"));
+        v.push(cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"));
+        if let Some(sketch) = app.menu.ink_sketch.or_else(|| sel_sketch(app)) {
+            v.push(ink_item(app, sketch));
+        }
+        v.push(act("ui.delete", "Delete", "delete").key("Del"));
+        v.push(Item::sep());
+    }
     if app.session.active_sketch.is_some() {
         v.extend(sketch_entity_items(app));
         v.push(Item::sep());
@@ -918,10 +929,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if let Some(sketch) = sel_sketch(app).filter(|_| !solid) {
-        if crate::grease_pencil::selected_strokes(app).is_some() {
-            v.push(cmd(app, crate::grease_pencil::SCALE, "Scale"));
-        }
-        v.extend(sketch_items(app, sketch));
+        v.extend(sketch_items(app, sketch).into_iter().filter(|item| !ink || !matches!(item.id.as_str(), "ui.enterGreasePencil" | "ui.delete")));
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
@@ -1124,6 +1132,10 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     v
 }
 
+fn ink_item(app: &SolveApp, sketch: u64) -> Item {
+    act("ui.enterGreasePencil", app.tr("cmd.sketch.grease_pencil"), "spline").with(json!({"sketch": sketch}))
+}
+
 fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let visible = crate::browser::sketch_visible(app, id);
     let profiles = !app.session.visibility.hidden_profiles.contains(&id);
@@ -1157,6 +1169,7 @@ fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.extrudeSketch", "Extrude", "extrude").key("E").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        rule.one(ink_item(app, id)),
         rule.one(act("ui.redefineSketch", "Redefine Sketch Plane", "plane").with(json!({ "sketch": id }))),
         replace_sketch_item(app, id).on(!editing),
         act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
@@ -2356,6 +2369,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.edit_sketch(id);
             }
         }
+        "ui.enterGreasePencil" => {
+            if let Some(id) = id_of(&p, "sketch") {
+                app.open_sketch(id, None, None, false);
+                if app.session.active_sketch == Some(id) {
+                    app.start(crate::grease_pencil::COMMAND);
+                }
+            }
+        }
         "ui.redefineSketch" => {
             if let Some(id) = id_of(&p, "sketch") {
                 crate::browser::redefine_sketch(app, id);
@@ -3027,33 +3048,35 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     let before = app.session.selection.clone();
     app.menu.over_geometry = app.viewport.hover.is_some();
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
-    app.menu.face =
-        app.viewport.hover.clone().and_then(|h| crate::viewport::candidate(app, &[h])).map(|(_, sel)| sel).filter(|s| matches!(s, Sel::Face { .. }));
+    let under = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).map(|(_, sel)| sel);
+    app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     // A right-click leaves a plane unselected, but the menu offers a sketch on it.
-    app.menu.plane = app.viewport.hover.clone().and_then(|h| crate::viewport::candidate(app, &[h])).and_then(|(_, sel)| match sel {
-        Sel::Plane { name } => Some(name),
+    app.menu.plane = under.as_ref().and_then(|sel| match sel {
+        Sel::Plane { name } => Some(name.clone()),
         _ => None,
     });
+    app.menu.ink_sketch = match &under {
+        Some(Sel::ExternalSketchCurve { sketch, id })
+            if crate::grease_pencil::ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some() =>
+        {
+            Some(*sketch)
+        }
+        _ => None,
+    };
     crate::select_other::close(app);
     if let Some(sel) = crate::viewport::sketch_constraint_at(app, at, app.viewport.hover.as_ref()) {
         select_under(app, at, before, sel);
-    } else if app.session.active_sketch.is_none()
-        && let Some(h) = app.viewport.hover.clone()
-        && let Some((_, sel)) = crate::viewport::candidate(app, &[h])
-        && !in_selection(app, &sel)
-        && !matches!(sel, Sel::Plane { .. } | Sel::Axis { .. })
-    {
-        let _ = app.run("select.set", json!({ "items": [sel] }));
-        app.menu.picked = Some((at, before, app.session.selection.clone()));
-    } else if app.session.active_sketch.is_some()
-        && let Some(h) = app.viewport.hover.clone()
-        && let Some((_, sel)) = crate::viewport::candidate(app, &[h])
-        && (matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
-            || crate::sketch_text::entity_for_selection(app, &sel).is_some())
-        && !in_selection(app, &sel)
-    {
-        let _ = app.run("select.set", json!({ "items": [sel] }));
-        app.menu.picked = Some((at, before, app.session.selection.clone()));
+    } else if let Some(sel) = under {
+        let takes = if app.session.active_sketch.is_none() {
+            !matches!(sel, Sel::Plane { .. } | Sel::Axis { .. })
+        } else {
+            matches!(sel, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. })
+                || app.menu.ink_sketch.is_some()
+                || crate::sketch_text::entity_for_selection(app, &sel).is_some()
+        };
+        if takes {
+            select_under(app, at, before, sel);
+        }
     }
     open_for(app, at, Target::Viewport);
 }

@@ -66,11 +66,7 @@ pub struct GreasePencilParams {
     /// Feature id or name of the sketch. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// Brush width in screen points, 2 to 24. Defaults to 8.
-    #[serde(default)]
-    #[schemars(range(min = 2, max = 24))]
-    pub width: Option<f32>,
-    /// Diameter of the ink in world units for perspective view.
+    /// Brush diameter in millimetres. Defaults to 1 mm.
     #[serde(default)]
     #[schemars(range(min = 1e-9, max = 1e9))]
     pub diameter: Option<f64>,
@@ -101,6 +97,30 @@ pub enum MoveInkParams {
 pub struct InkStroke {
     pub sketch: SketchTarget,
     pub wire: String,
+}
+
+/// Strokes to erase in one undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EraseInkParams {
+    #[schemars(length(min = 1, max = 10000))]
+    pub strokes: Vec<InkStroke>,
+}
+
+/// Set the width, sRGB color, or both on the selected strokes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditInkParams {
+    #[schemars(length(min = 1, max = 10000))]
+    pub strokes: Vec<InkStroke>,
+    #[schemars(range(min = 1e-9, max = 1e9))]
+    pub diameter: Option<f64>,
+    pub color: Option<[u8; 3]>,
+}
+
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct InkEditResult {
+    pub strokes: usize,
 }
 
 /// Uniform scale about the center of the selected strokes.

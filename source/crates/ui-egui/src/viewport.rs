@@ -5,6 +5,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use serde_json::json;
 use solidcore_record::{Plane, Vec2, Vec3};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_with_sampler};
@@ -148,6 +149,8 @@ impl ViewScenes {
 #[derive(Default)]
 pub struct ViewportState {
     pub(crate) ink_move: Option<crate::grease_pencil::Move>,
+    pub(crate) ink_pick: std::sync::Mutex<crate::grease_pencil::InkPickCache>,
+    pub(crate) ink_hover_frame: Option<Mat>,
     /// Touchscreen gesture ownership and contacts for the shared camera handler.
     pub(crate) touch: crate::navigation::TouchNavigation,
     /// The faces the modelling kernel refuses that the window points at (a failed operation's
@@ -1147,10 +1150,35 @@ fn base_scene_key(app: &SolveApp) -> u64 {
     h.finish()
 }
 
+fn selected_ink<'a>(app: &'a SolveApp, world: &'a solidcraft_engine::doc::ModelState) -> impl Iterator<Item = (u64, &'a str)> {
+    app.session.selection.iter().filter_map(move |sel| {
+        let (Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }) = sel else { return None };
+        crate::grease_pencil::ink_wire(world, *sketch, id).map(|_| (*sketch, id.as_str()))
+    })
+}
+
+fn hovered_ink(app: &SolveApp) -> Option<(u64, &str, &Mat)> {
+    let Hit::SketchCurve { sketch, id, .. } = app.viewport.hover.as_ref()? else { return None };
+    Some((*sketch, id, app.viewport.ink_hover_frame.as_ref()?))
+}
+
+fn ink_highlight(t: &Tokens) -> Color32 {
+    t.hover_profile_edge.lerp_to_gamma(Color32::BLACK, 0.24)
+}
+
 fn sketch_scene_key(app: &SolveApp, proj: &Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scene_key(app).hash(&mut h);
     app.viewport.ink_move.as_ref().map(|m| &m.strokes).hash(&mut h);
+    crate::grease_pencil::pending_erase(app).hash(&mut h);
+    let world = crate::open_meshing::shown_world(app);
+    for stroke in selected_ink(app, &world) {
+        stroke.hash(&mut h);
+    }
+    hovered_ink(app).map(|(sketch, id, frame)| (sketch, id, frame.map(|col| col.map(f64::to_bits)))).hash(&mut h);
+    if let Some(edit) = crate::grease_pencil::stroke_edit(app) {
+        edit.hash_preview(&mut h);
+    }
     app.viewport.wireframe.generation().hash(&mut h);
     app.ui.ground_shadow.hash(&mut h);
     // The ground shadow lies under the bodies where a joint drag draws them.
@@ -1169,7 +1197,7 @@ fn sketch_scene_key(app: &SolveApp, proj: &Proj) -> u64 {
     previewed_sketch_plane(app).map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
     app.preferences.sketch_conflict_colour.hash(&mut h);
-    (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
+    (std::sync::Arc::as_ptr(&world) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
@@ -3515,6 +3543,10 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         })
         .chain(failing.iter().map(|ss| (ss.feature, &**ss, true, vec![solidcraft_engine::doc::IDENTITY])))
         .collect();
+    let selected_ink: std::collections::BTreeSet<_> = selected_ink(app, &st).collect();
+    let hovered_ink = hovered_ink(app);
+    let ink_highlight = ink_highlight(&tk);
+    let ink_edit = crate::grease_pencil::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
         let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
         // A budget per sketch, so one large sketch leaves the next its curves (#6524).
@@ -3566,65 +3598,74 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
         let conflict = if active { Conflict::of(app, &ss.sketch, &ss.report) } else { Conflict::default() };
         let mut owners = Vec::new();
-        // The selection layer draws the stroke being moved. Remove its old position
-        // from this cached scene until the gesture ends.
-        let rest = app.viewport.ink_move.as_ref().and_then(|m| m.strokes.get(&sid)).map(|ids| {
-            let mut sk = ss.sketch.clone();
-            sk.wires.retain(|w| !ids.contains(&w.id));
-            sk
-        });
-        let lines =
-            sketch_lines_with_sampler(rest.as_ref().unwrap_or(&ss.sketch), &ss.plane, active, &ss.report.curve_determined, |_, index, plane| {
-                let parts = if here {
-                    typed_curves.remove(&index).unwrap_or_default()
-                } else {
-                    crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
-                };
-                owners.extend(std::iter::repeat_n(index, parts.len()));
-                parts
-            });
-        let perspective = proj.cam.fov > 0.0;
-        let ink_halo = crate::grease_pencil::ink_width(proj, SKETCH_HALO_WIDTH, None);
-        for (k, (pts, col, cons, ink)) in lines.into_iter().enumerate() {
-            let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let segs = sketch_segments(&pts, if ink.is_some() { 0 } else { sketch_line_mode(col, cons) }, unit);
-            let haloed =
-                (app.preferences.sketch_halo && !active && (ink.is_some() || (col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)))
-                    || (app.preferences.dimension_rim && col == colors::SKETCH_FIXED);
-            let colour = if let Some([r, g, b]) = ink.as_ref().and_then(|ink| ink.color) {
-                [r, g, b, 255]
-            } else if conflicting {
-                c4(tk.sketch_conflict)
+        let lines = sketch_lines_with_sampler(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, |_, index, plane| {
+            let parts = if here {
+                typed_curves.remove(&index).unwrap_or_default()
             } else {
-                sketch_color(&tk, col)
+                crate::sketch_display::curve_sample(app, sid, index, plane, proj).parts.clone()
             };
-            let width = ink.as_ref().map_or(if cons { 1.2 } else { 2.0 }, |ink| crate::grease_pencil::ink_width(proj, ink.width, ink.diameter) * ppp);
-            strokes.push((segs, sc.color(colour), width, haloed, ink.is_some()));
+            owners.extend(std::iter::repeat_n(index, parts.len()));
+            parts
+        });
+        for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
+            let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
+            let segs = sketch_segments(&pts, sketch_line_mode(col, cons), unit);
+            let haloed = (app.preferences.sketch_halo && !active && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
+                || (app.preferences.dimension_rim && col == colors::SKETCH_FIXED);
+            let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
+            strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
         }
         // Active sketches retain their existing through-body display. Inactive sketches
         // can opt into the same behaviour in Preferences.
         let through = active || app.preferences.reference_geometry_through_bodies;
         let halo = sc.color(c4(tk.sketch_halo));
         for m in &frames {
-            for (segs, _, width, _, ink) in strokes.iter().filter(|stroke| stroke.3) {
+            for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
                 for (a, b) in segs {
-                    if *ink {
-                        sc.ink_line(at(m, *a), at(m, *b), halo, width + ink_halo, perspective, through && !perspective);
-                    } else {
-                        sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, through);
-                    }
+                    sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, through);
                 }
             }
-            for (segs, color, width, _, ink) in &strokes {
+            for (segs, color, width, _) in &strokes {
                 for (a, b) in segs {
-                    if *ink {
-                        sc.ink_line(at(m, *a), at(m, *b), *color, *width, perspective, through && !perspective);
-                    } else {
-                        sc.line(at(m, *a), at(m, *b), *color, *width, through);
-                    }
+                    sc.line(at(m, *a), at(m, *b), *color, *width, through);
                 }
             }
         }
+        let moved = app.viewport.ink_move.as_ref().and_then(|drag| drag.strokes.get(&sid));
+        let erased = crate::grease_pencil::pending_erase(app).filter(|(sketch, _)| sid == *sketch).map(|(_, ids)| ids);
+        let ink = |scene: &mut GpuScene, halo: bool| {
+            for wire in &ss.sketch.wires {
+                let Some(diameter) = wire.ink_diameter else { continue };
+                if moved.is_some_and(|ids| ids.contains(&wire.id)) || erased.is_some_and(|ids| ids.contains(&wire.id)) {
+                    continue;
+                }
+                let preview = ink_edit.and_then(|edit| edit.preview(sid, wire));
+                let (diameter, ink) = preview.unwrap_or((diameter, wire.ink_color));
+                let selected = preview.is_none() && selected_ink.contains(&(sid, wire.id.as_str()));
+                let extra = if halo { SKETCH_HALO_WIDTH } else { 0.0 };
+                let width = crate::grease_pencil::render_width(proj, diameter, extra) * ppp;
+                for frame in &frames {
+                    let lit = selected || hovered_ink == Some((sid, wire.id.as_str(), frame));
+                    // Recolour the stroke itself. A wider pass at the same depth shows its caps.
+                    if halo && (lit || preview.is_some()) {
+                        continue;
+                    }
+                    let color = if lit {
+                        ink_highlight
+                    } else if halo {
+                        tk.sketch_halo
+                    } else {
+                        crate::grease_pencil::ink_color(ink)
+                    };
+                    let color = scene.color(c4(color));
+                    scene.ink_path(wire.pts.iter().map(|&point| at(frame, point)), color, width);
+                }
+            }
+        };
+        if app.preferences.sketch_halo && !active {
+            ink(&mut sc, true);
+        }
+        ink(&mut sc, false);
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
@@ -4990,7 +5031,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let shown = snapping.then(|| crate::dialogs::SnapPoints::of(&ss.sketch));
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if picking_3d_curve_points(app) && !ss.sketch.view.hide_points {
-            for wire in &ss.sketch.wires {
+            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
                 for (index, at) in wire.fit.iter().enumerate() {
                     if let Some(sp) = proj.to_screen(*at) {
                         let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
@@ -5125,16 +5166,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         for w in &ss.sketch.wires {
             let straight = w.fit.len() == 2;
             let tier = tier(w.link.is_none());
-            let width = w.ink_width.map(|width| crate::grease_pencil::ink_width(proj, width, w.ink_diameter));
+            if w.ink_diameter.is_some() {
+                continue;
+            }
             let pts: Vec<(Pos2, Vec3)> = w.pts.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
             for seg in pts.windows(2) {
-                let reach = width.map_or(6.0, |width| {
-                    let offset = seg[1].0 - seg[0].0;
-                    let t = ((pos - seg[0].0).dot(offset) / offset.length_sq().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
-                    let a = crate::grease_pencil::ink_width_at(proj, width, seg[0].1);
-                    let b = crate::grease_pencil::ink_width_at(proj, width, seg[1].1);
-                    6.0_f32.max(((1.0 - t) * a + t * b) * 0.5)
-                });
+                let reach = 6.0;
                 let dd = seg_dist(pos, seg[0].0, seg[1].0) - bonus;
                 if dd < reach {
                     curve_near = curve_near.min(dd);
@@ -5237,15 +5274,13 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let wireframe = app.ui.visual_style == 2;
     let hidden_edges = app.preferences.select_hidden_edges;
     let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack));
-    if proj.cam.fov > 0.0 && !through {
-        hits.retain(|hit| {
-            let Hit::SketchCurve { sketch, id, point, .. } = hit else { return true };
-            let ink = st
-                .sketch(*sketch)
-                .and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
-                .is_some_and(|w| w.ink_width.is_some());
-            !ink || visible(*point, slack)
-        });
+    if !crate::render_workspace::active(app)
+        && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves")
+        && let Some((ink, _)) = crate::grease_pencil::nearby_ink(app, &st, proj, pos, 4.0, None, |p| {
+            kept(p) && (wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack))
+        })
+    {
+        hits.insert(before_curves, ink);
     }
     // Vertices (edge end points) and edges, within 7 and 6 points of the cursor.
     let reach = crate::pick_index::reach(proj, pos, 8.0);
@@ -6114,7 +6149,10 @@ pub(crate) fn snap_allowed(app: &SolveApp, snaps: bool, h: &Hit) -> bool {
 /// The selection a click on `h` makes with no dialog (sketch entities only belong to the active sketch).
 fn hit_candidate(app: &SolveApp, h: &Hit) -> Option<(Hit, Sel)> {
     match h {
-        Hit::SketchCurve { sketch, id, .. } if crate::sketch_view::active_sketch(app) != Some(*sketch) => {
+        Hit::SketchCurve { sketch, id, .. }
+            if crate::sketch_view::active_sketch(app) != Some(*sketch)
+                || crate::grease_pencil::ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some() =>
+        {
             Some((h.clone(), Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }))
         }
         Hit::SketchPoint { sketch, id, .. } if crate::sketch_view::active_sketch(app) != Some(*sketch) => {
@@ -6515,9 +6553,9 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
 /// The body the current hover actually selects, after the active dialog's filter.
 fn hovered_body(app: &SolveApp) -> Option<String> {
     let hit = app.viewport.hover.as_ref()?;
-    if let Some(tool) = &app.tool {
+    if app.tool.is_some() || crate::grease_pencil::edit_picking(app) {
         return match hit {
-            Hit::Face { body, .. } if tool.kind == crate::tools::Kind::Freehand => Some(body.clone()),
+            Hit::Face { body, .. } => brush_face_hover(app).then(|| body.clone()),
             _ => None,
         };
     }
@@ -6528,6 +6566,10 @@ fn hovered_body(app: &SolveApp) -> Option<String> {
     }
 }
 
+fn brush_face_hover(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Freehand) || crate::grease_pencil::edit_picking(app)
+}
+
 fn highlight_geometry_key(app: &SolveApp) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let selected = app.highlighted();
@@ -6536,7 +6578,7 @@ fn highlight_geometry_key(app: &SolveApp) -> u64 {
     (std::sync::Arc::as_ptr(&crate::open_meshing::shown_world(app)) as usize).hash(&mut h);
     serde_json::to_string(&selected).unwrap_or_default().hash(&mut h);
     // The brush lights the whole body. A different face on it draws the same highlight.
-    if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Freehand) {
+    if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
     }
     hover_drawn(&crate::snap_wake::lit_face(app)).hash(&mut h);
@@ -7314,6 +7356,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         && t.sel_face.a() == 255
         && !projected
         && sel.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Body { .. })).take(2).count() == 1;
+    let (unit, proj) = (grid_step(app.cam.half_height()).0, display_proj(app));
     for x in &sel {
         match x {
             Sel::Face { body, index, .. } => {
@@ -7444,17 +7487,15 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                     }
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
                     // A 3D sketch curve of that sketch.
-                    if let Some(width) = w.ink_width {
-                        let drag = app.viewport.ink_move.as_ref().filter(|m| m.strokes.get(sketch).is_some_and(|ids| ids.contains(id)));
-                        let transform = drag.map_or(&solidcraft_engine::doc::IDENTITY, |m| &m.transform);
-                        let proj = display_proj(app);
-                        let perspective = proj.cam.fov > 0.0;
-                        let width = (crate::grease_pencil::ink_width(&proj, width, w.ink_diameter)
-                            + crate::grease_pencil::ink_width(&proj, 2.0, None))
-                            * app.viewport.pixels_per_point();
-                        for q in w.pts.windows(2) {
-                            let at = |p| solidcraft_engine::doc::apply_point(transform, p).to_f32();
-                            feedback.ink_line(at(q[0]), at(q[1]), sel_edge, width, perspective, !perspective);
+                    if let Some(diameter) = w.ink_diameter {
+                        if let Some(drag) = app.viewport.ink_move.as_ref().filter(|m| m.strokes.get(sketch).is_some_and(|ids| ids.contains(id))) {
+                            let color = feedback.color(c4(ink_highlight(&t)));
+                            let width = crate::grease_pencil::render_width(&proj, diameter, 0.0) * app.viewport.pixels_per_point();
+                            feedback.ink_path(
+                                w.pts.iter().map(|&point| solidcraft_engine::doc::apply_point(&drag.transform, point).to_f32()),
+                                color,
+                                width,
+                            );
                         }
                     } else {
                         for q in w.pts.windows(2) {
@@ -7481,10 +7522,9 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     }
     // A sketch picked in the Browser or the timeline: all its curves in their line types, over
     // the model, also while the sketch is hidden or inside a body, so it is easy to find.
-    let (unit, proj) = (grid_step(app.cam.half_height()).0, display_proj(app));
     let sel_edge = feedback.color(c4(t.sel_edge));
     for ss in sketches.iter().filter_map(|id| st.sketch(*id)) {
-        for (pts, col, cons, _) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
+        for (pts, col, cons) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
             crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone()
         }) {
             for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit) {
@@ -7496,7 +7536,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // types in the hover colour, unless already selected.
     if let Some(ss) = hover_sketch.and_then(|id| st.sketch(id)) {
         let hover_edge_col = feedback.color(c4(t.hover_profile_edge));
-        for (pts, col, cons, _) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
+        for (pts, col, cons) in sketch_lines_with_sampler(&ss.sketch, &ss.plane, false, &[], |_, index, plane| {
             crate::sketch_display::curve_sample(app, ss.feature, index, plane, &proj).parts.clone()
         }) {
             for (a, b) in sketch_segments(&pts, sketch_line_mode(col, cons), unit) {
@@ -7513,6 +7553,10 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     hovered.extend(component_hover.into_iter().flatten());
     let body_hover = hovered_body(app);
     hovered.extend(body_hover.iter().map(|name| Sel::Body { name: name.clone() }));
+    let brush_outline = body_hover.as_deref().filter(|_| brush_face_hover(app)).map(|name| {
+        let blue = ink_highlight(&t);
+        (name, EdgeColours::new(&mut feedback, blue, blue))
+    });
     if let Some((_, item @ (Sel::Body { .. } | Sel::Occurrence { .. } | Sel::Feature { .. }))) =
         app.dialog.as_ref().and_then(|d| d.list_hover.as_ref())
     {
@@ -7537,6 +7581,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
         }
     }
     for b in st.bodies.iter().filter(|b| app.body_visible(&b.name)) {
+        let hover_edge = brush_outline.filter(|(name, _)| *name == b.name).map_or(hover_edge, |(_, edge)| edge);
         // A body the preview stands in for is not lit, its old faces fighting with the preview,
         // but outlined by what the preview draws for it where it says (a combine's result, or a
         // tool it ghosts).
@@ -7714,6 +7759,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     // The feedback palette extends the scene's own: set it before sharing the geometry, and keep
     // the indices valid on the cache hit above.
     sc.palette = feedback.palette.clone();
+    sc.ink.append(&mut feedback.ink);
     if projected {
         sc.tris.append(&mut feedback.tris);
         sc.trans.append(&mut feedback.trans);
@@ -8185,10 +8231,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // An appearance swatch uses this frame's hover as its drop target.
     let swatch_released =
         ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::has_payload_of_type::<solidcraft_engine::doc::appearance::Look>(ui.ctx());
-    let freehand = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Freehand);
+    let freehand = app.tool.as_ref().is_some_and(|t| crate::grease_pencil::is_tool(t.kind));
+    let ink_color_pick = crate::grease_pencil::edit_picking(app);
+    let brush_pointer = freehand || ink_color_pick;
     let hits = hover
         .filter(|_| {
-            !freehand
+            !brush_pointer
                 && inside
                 && app.viewport.boxsel.is_none()
                 && !crate::joint_drag::active(app)
@@ -8210,7 +8258,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // corner drawn from the origin is the fixed origin, which ends no two curves.
     let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
-    let cand = if freehand {
+    let cand = if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
         let point = if primary_pressed && point.is_some() {
             ui.input(|i| i.pointer.press_origin()).or(point).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p))
@@ -8218,19 +8266,27 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             point
         };
         let hit = crate::grease_pencil::depth_hover(app, &proj, point, ui.ctx());
-        hit.filter(|_| !primary_down || app.tool.as_ref().is_some_and(|tool| tool.brush.picking_color)).map(|h| (h, None))
-    } else if app.tool.is_some() {
-        tool_hover(app, &hits).map(|h| (h, None))
-    } else if let Some((hit, sel)) = corner {
-        Some((hit, Some(sel)))
+        hit.filter(|_| {
+            !primary_down
+                || ink_color_pick
+                || app.tool.as_ref().is_some_and(|tool| tool.brush.picking_color || tool.kind == crate::tools::Kind::InkErase)
+        })
+        .map(|h| (h, None))
     } else {
-        // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
-        crate::dialogs_frame::tube_hover(app, &hits).map(|h| (h, None)).or_else(|| candidate(app, &hits).map(|(h, s)| (h, Some(s))))
+        app.viewport.ink_hover_frame = None;
+        if app.tool.is_some() {
+            tool_hover(app, &hits).map(|h| (h, None))
+        } else if let Some((hit, sel)) = corner {
+            Some((hit, Some(sel)))
+        } else {
+            // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
+            crate::dialogs_frame::tube_hover(app, &hits).map(|h| (h, None)).or_else(|| candidate(app, &hits).map(|(h, s)| (h, Some(s))))
+        }
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
-    if freehand || !(hover_frozen && inside) {
+    if brush_pointer || !(hover_frozen && inside) {
         app.viewport.hover = cand.as_ref().map(|c| c.0.clone());
     }
     wake_centre(app, &hits, hover, &proj);
@@ -8245,7 +8301,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let navigating_from_press = freehand || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
     let held = crate::select_other::track_hold(app, ui.ctx(), &proj, inside, primary_pressed, primary_down, hover, navigating_from_press);
     crate::select_other::hover_override(app);
     list_hover(app);
@@ -8259,7 +8315,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         rotating,
         app.tool.is_none()
             && app.dialog.is_none()
-            && crate::sketch_view::active_sketch(app).is_none()
             && !joint_handle_pointer
             && ui.is_enabled()
             && !held
@@ -8446,7 +8501,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     // ---- interaction ----
-    if freehand {
+    if brush_pointer {
         crate::grease_pencil::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap on a planar face sketches on it (`pencil`).
@@ -8639,7 +8694,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
-        if resp.clicked() && !held && !reference_pick && !dim_accept && !joint_handle_pointer && !app.viewport.draw_drag_handled {
+        if resp.clicked() && !ink_color_pick && !held && !reference_pick && !dim_accept && !joint_handle_pointer && !app.viewport.draw_drag_handled {
             if crate::browser_canvas::click(app, &proj, p) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108).
             } else if app.tool.is_some() {
@@ -10060,12 +10115,14 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool) {
             }
         }
     }
-    if app.dialog.is_none()
-        && crate::sketch_view::active_sketch(app).is_none()
-        && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves")
-    {
-        for ss in st.sketches.iter().filter(|ss| solidcraft_engine::view::sketch_shown(&app.session, ss.feature)) {
-            for wire in ss.sketch.wires.iter().filter(|w| w.ink_width.is_some()) {
+    if app.dialog.is_none() && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
+        let active = crate::sketch_view::active_sketch(app);
+        for ss in st
+            .sketches
+            .iter()
+            .filter(|ss| active.is_none_or(|sketch| sketch == ss.feature) && solidcraft_engine::view::sketch_shown(&app.session, ss.feature))
+        {
+            for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_some()) {
                 let points = to2(&wire.pts);
                 if (bx.crossing || points.len() == wire.pts.len()) && bx.takes(&points) {
                     out.push(Sel::ExternalSketchCurve { sketch: ss.feature, id: wire.id.clone() });
@@ -10393,14 +10450,6 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 painter.circle_stroke(p, 6.0, Stroke::new(2.0, col));
             }
         }
-        Some(Hit::SketchCurve { sketch, id, .. })
-            if let Some(frame) = app.tool.as_ref().and_then(|t| t.brush.hover_frame.as_ref())
-                && let Some(wire) = crate::grease_pencil::ink_wire(&st, *sketch, id)
-                && let Some(width) = wire.ink_width =>
-        {
-            let points: Vec<_> = wire.pts.iter().map(|&p| solidcraft_engine::doc::apply_point(frame, p)).collect();
-            crate::tools::paint_sketch_path(&points, 0, painter, proj, Stroke::new(width + 3.0, col));
-        }
         // Trim shows the piece it would take away instead (`sketch_tools::preview`, #3052).
         Some(Hit::SketchCurve { sketch, id, .. }) if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some() => {}
         Some(Hit::SketchCurve { sketch, id, .. }) => {
@@ -10680,7 +10729,7 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
         }
         let mut points = Vec::new();
         if app.preferences.select_3d_curve_points {
-            points.extend(sk.wires.iter().flat_map(|wire| wire.fit.iter().copied()));
+            points.extend(sk.wires.iter().filter(|wire| wire.ink_diameter.is_none()).flat_map(|wire| wire.fit.iter().copied()));
         }
         let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);

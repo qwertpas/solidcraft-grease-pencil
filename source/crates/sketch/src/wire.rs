@@ -11,14 +11,8 @@ use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
 
 /// Most points one wire may have.
 pub const MAX_WIRE_POINTS: usize = 100_000;
-pub const MIN_INK_WIDTH: f32 = 2.0;
-pub const MAX_INK_WIDTH: f32 = 24.0;
-pub const DEFAULT_INK_WIDTH: f32 = 8.0;
-
-/// Finished ink can be scaled beyond the brush's drawing range.
-pub fn scaled_ink_width(width: f32, factor: f64) -> f32 {
-    (width * factor as f32).clamp(0.125, 1024.0)
-}
+/// The default brush diameter in millimetres.
+pub const DEFAULT_INK_DIAMETER: f64 = 1.0;
 
 /// Coordinate meaning of a stored wire and its editable fit points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,10 +71,7 @@ pub struct Wire {
     /// line; more: a smooth spline). `pts` is made from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fit: Vec<Vec3>,
-    /// Grease Pencil brush width in screen points.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ink_width: Option<f32>,
-    /// Diameter of the ink in world units for perspective projection.
+    /// Grease Pencil diameter in millimetres. Absent on ordinary sketch curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ink_diameter: Option<f64>,
     /// Custom Grease Pencil sRGB color. The theme supplies the color when absent.
@@ -422,7 +413,6 @@ impl Sketch {
                 || w.pts.is_empty()
                 || w.pts.len() > MAX_WIRE_POINTS
                 || w.fit.len() > MAX_FIT_POINTS
-                || w.ink_width.is_some_and(|w| scaled_ink_width(w, 1.0) != w)
                 || w.ink_diameter.is_some_and(|w| !(1e-9..=1e9).contains(&w))
                 || (w.pts.len() == 1 && w.fit.len() != 1)
                 || w.pts.iter().chain(&w.fit).any(|p| !in_range3(*p))
@@ -495,7 +485,6 @@ impl Sketch {
                 space: WireSpace::Component,
                 link: Some(id.to_string()),
                 fit: Vec::new(),
-                ink_width: None,
                 ink_diameter: None,
                 ink_color: None,
                 arc: None,
@@ -537,7 +526,6 @@ impl Sketch {
             space,
             link: None,
             fit: fit.to_vec(),
-            ink_width: None,
             ink_diameter: None,
             ink_color: None,
             arc: None,
@@ -569,7 +557,6 @@ impl Sketch {
             space,
             link: None,
             fit: fit.to_vec(),
-            ink_width: None,
             ink_diameter: None,
             ink_color: None,
             arc: Some(arc),
@@ -591,7 +578,6 @@ impl Sketch {
             space,
             link: None,
             fit: ctrl.to_vec(),
-            ink_width: None,
             ink_diameter: None,
             ink_color: None,
             arc: None,

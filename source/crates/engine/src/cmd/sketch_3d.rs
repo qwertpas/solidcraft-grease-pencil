@@ -8,6 +8,8 @@
 //! Coincident and Fix take 3D refs (`<curve>.start`, `.end`, `.through`, `.<n>`, or a 3D point's
 //! id), and Along Axis holds a 3D line parallel to an axis.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Value, json};
 use solidcore_record::{Vec2, Vec3};
 use solidcraft_geom::prelude::*;
@@ -19,9 +21,9 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, vec3};
 use crate::schema::sketch::Constrained;
 use crate::schema::sketch_3d::{
-    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Curves3dResult, GreasePencilParams, Line3dParams, Move3dParams,
-    Move3dResult, MoveInkParams, OnPlaneParams, OnPlaneResult, POINT3_MUST, Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams,
-    point3_coordinates,
+    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Curves3dResult, EditInkParams, EraseInkParams,
+    GreasePencilParams, InkEditResult, Line3dParams, Move3dParams, Move3dResult, MoveInkParams, OnPlaneParams, OnPlaneResult, POINT3_MUST,
+    Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams, point3_coordinates,
 };
 use crate::schema::sketch_dimension::DimensionResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -40,9 +42,21 @@ const ON_PLANE_CONTRACT: TypedContract<OnPlaneParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.grease_pencil", "Grease Pencil", crate::checked!("sketch.grease_pencil", grease_pencil))
         .icon("spline")
+        .key("G")
         .contract(&GREASE_PENCIL_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
-        .params("points: [[x,y,z]…] world fit points in mm; width?: 2 to 24 screen points (default 8); diameter?: ink diameter in mm for perspective; color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
+        .params("points: [[x,y,z]…] world fit points in mm; diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
+    CommandSpec::new("sketch.erase_ink", "Grease Eraser", crate::checked!("sketch.erase_ink", erase_ink))
+        .icon("delete")
+        .key("Shift+G")
+        .contract(&TypedContract::<EraseInkParams>::new())
+        .output(output_schema_for::<InkEditResult>)
+        .params("strokes: [{sketch: id or name, wire: stroke id}]. Erases the strokes in one undo step."),
+    CommandSpec::new("sketch.edit_ink", "Edit Stroke", crate::checked!("sketch.edit_ink", edit_ink_style))
+        .icon("appearance")
+        .contract(&TypedContract::<EditInkParams>::new())
+        .output(output_schema_for::<InkEditResult>)
+        .params("strokes: [{sketch: id or name, wire: stroke id}], diameter?: width in mm, color?: sRGB bytes [r,g,b]. Give at least one style change."),
     CommandSpec::new("sketch.move_ink", "Move Grease Pencil Stroke", crate::checked!("sketch.move_ink", move_ink))
         .icon("sketch_move")
         .contract(&TypedContract::<MoveInkParams>::new())
@@ -260,13 +274,6 @@ fn spline3d(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn grease_pencil(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.grease_pencil";
-    let width = match p.get("width").filter(|w| !w.is_null()) {
-        Some(value) => value
-            .as_f64()
-            .filter(|w| (f64::from(solidcraft_sketch::MIN_INK_WIDTH)..=f64::from(solidcraft_sketch::MAX_INK_WIDTH)).contains(w))
-            .ok_or_else(|| bad(cmd, "`width` must be from 2 to 24 screen points"))? as f32,
-        None => solidcraft_sketch::DEFAULT_INK_WIDTH,
-    };
     let color = p
         .get("color")
         .filter(|value| !value.is_null())
@@ -276,17 +283,29 @@ fn grease_pencil(s: &mut Session, p: &Value) -> Result<Value> {
         .get("diameter")
         .filter(|v| !v.is_null())
         .map(|v| v.as_f64().filter(|w| (1e-9..=1e9).contains(w)).ok_or_else(|| bad(cmd, "`diameter` must be from 1e-9 to 1e9 mm")))
-        .transpose()?;
-    drawn_spline(s, p, cmd, 2, |sk, at| {
-        let id = sk.add_drawn_wire_in(at, WireSpace::Component)?;
+        .transpose()?
+        .unwrap_or(solidcraft_sketch::DEFAULT_INK_DIAMETER);
+    let inverse = inverse_owner_frame(s, p, cmd)?;
+    let inputs = point_values(cmd, p, 2)?;
+    let points = points3(s, cmd, &inputs, &inverse)?;
+    let fitted: Vec<_> = points.iter().map(|(point, _)| *point).collect();
+    let ((id, constraints), info) = edit(s, p, cmd, false, |sk, _| {
+        let id = sk.add_drawn_wire_in(&fitted, WireSpace::Component)?;
         sk.view.three_d = true;
         if let Some(wire) = sk.wires.last_mut() {
-            wire.ink_width = Some(width);
-            wire.ink_diameter = diameter;
+            wire.ink_diameter = Some(diameter);
             wire.ink_color = color;
         }
-        Ok(id)
-    })
+        // Ink has no automatic joints. Only positions explicitly set by expressions are held.
+        let held: Vec<_> = points
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (_, expr))| expr.map(|expr| (WirePoint { wire: id.clone(), index }, Some(expr))))
+            .collect();
+        let constraints = place_points(sk, cmd, &held)?;
+        Ok((id, constraints))
+    })?;
+    reply(cmd, Curves3dResult { curves: vec![id], sketch: info, constraints, created: None, param_warnings: Vec::new() })
 }
 
 fn move_ink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -314,8 +333,7 @@ fn scale_ink(s: &mut Session, p: &Value) -> Result<Value> {
     edit_ink(s, p, cmd, solidcraft_doc::IDENTITY, factor)
 }
 
-fn edit_ink(s: &mut Session, p: &Value, cmd: &str, mut world_move: solidcraft_doc::Mat, factor: f64) -> Result<Value> {
-    use solidcraft_doc::{apply_point, mat_inverse, mat_mul};
+fn ink_groups(s: &Session, p: &Value, cmd: &str) -> Result<BTreeMap<u64, BTreeSet<String>>> {
     let strokes = match p.get("strokes") {
         Some(strokes) => strokes
             .as_array()
@@ -324,25 +342,102 @@ fn edit_ink(s: &mut Session, p: &Value, cmd: &str, mut world_move: solidcraft_do
             .ok_or_else(|| bad(cmd, "`strokes` must be a nonempty list of {sketch, wire}"))?,
         None => std::slice::from_ref(p),
     };
-    let world = s.world_state()?;
-    let mut bounds = crate::geom::Aabb3::EMPTY;
-    let mut groups = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
     for stroke in strokes {
-        if !stroke.get("sketch").is_some_and(|id| !id.is_null()) {
+        if stroke.get("sketch").is_none_or(Value::is_null) {
             return Err(bad(cmd, "each stroke must name its sketch"));
         }
-        let id = sketch_store::target(s, stroke, cmd)?;
+        let sketch = sketch_store::target(s, stroke, cmd)?;
         let wire = stroke.get("wire").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`wire` must be a stroke id"))?;
-        let drawn = world
-            .sketch(id)
-            .and_then(|ss| ss.sketch.wires.iter().find(|w| w.id == wire && w.ink_width.is_some()))
-            .ok_or_else(|| bad(cmd, format!("`{wire}` is not a Grease Pencil stroke in that sketch")))?;
-        if factor != 1.0 {
-            for &point in &drawn.pts {
-                bounds.add(point);
+        let sk = sketch_store::read(&s.doc, sketch)?;
+        if !sk.wire_index(wire).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.ink_diameter.is_some()) {
+            return Err(bad(cmd, format!("`{wire}` is not a Grease Pencil stroke in that sketch")));
+        }
+        groups.entry(sketch).or_default().insert(wire.to_owned());
+    }
+    Ok(groups)
+}
+
+fn edit_ink_style(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.edit_ink";
+    let style: EditInkParams = serde_json::from_value(p.clone()).map_err(|err| bad(cmd, err.to_string()))?;
+    if let Some(diameter) = style.diameter
+        && !(1e-9..=1e9).contains(&diameter)
+    {
+        return Err(bad(cmd, "give a diameter from 0.000000001 to 1000000000 mm"));
+    }
+    if style.diameter.is_none() && style.color.is_none() {
+        return Err(bad(cmd, "give a width or color"));
+    }
+    let mut strokes = 0;
+    for (id, ids) in ink_groups(s, p, cmd)? {
+        let mut sk = sketch_store::read(&s.doc, id)?.clone();
+        for wire in sk.wires.iter_mut().filter(|wire| ids.contains(&wire.id)) {
+            if let Some(color) = style.color {
+                wire.ink_color = Some(color);
+            }
+            if let Some(diameter) = style.diameter {
+                wire.ink_diameter = Some(diameter);
+            }
+            strokes += 1;
+        }
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
+    reply(cmd, InkEditResult { strokes })
+}
+
+fn erase_ink(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.erase_ink";
+    let mut strokes = 0;
+    for (id, ids) in ink_groups(s, p, cmd)? {
+        strokes += ids.len();
+        delete_ink(s, id, &ids.into_iter().collect::<Vec<_>>())?;
+    }
+    reply(cmd, InkEditResult { strokes })
+}
+
+/// Ink-only removal can skip solving the planar sketch. Keep even an empty sketch if another
+/// feature uses it: erasing ink is never a request to delete the dependent feature.
+pub(super) fn delete_ink(s: &mut Session, id: u64, ids: &[String]) -> Result<()> {
+    let mut sk = sketch_store::read(&s.doc, id)?.clone();
+    sk.remove_wires(ids);
+    let empty = crate::edit_start::empty_geometry(&sk)
+        && sk.links.is_empty()
+        && sk.constraints.is_empty()
+        && sk.wire_constraints.is_empty()
+        && sk.patterns.is_empty()
+        && sk.offsets.is_empty()
+        && sk.freeform_offsets.is_empty();
+    let used = s.doc.feature(id).is_some_and(|sketch| {
+        s.doc.features.iter().any(|f| f.id != id && (f.kind.input_sketches().contains(&id) || f.kind.names_feature(id, &sketch.name)))
+    });
+    if empty && !used {
+        if s.active_sketch == Some(id) {
+            // Close via the shared receiver to restore the marker and notify the view.
+            // Finish sees the original stroke data and therefore retains the sketch.
+            s.finish_edit_receivers()?;
+        }
+        s.doc_mut().delete_feature(id)?;
+    } else {
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
+    Ok(())
+}
+
+fn edit_ink(s: &mut Session, p: &Value, cmd: &str, mut world_move: solidcraft_doc::Mat, factor: f64) -> Result<Value> {
+    use solidcraft_doc::{apply_point, mat_inverse, mat_mul};
+    let groups = ink_groups(s, p, cmd)?;
+    let mut bounds = crate::geom::Aabb3::EMPTY;
+    if factor != 1.0 {
+        let world = s.world_state()?;
+        for (&id, ids) in &groups {
+            let sketch = world.sketch(id).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
+            for wire in sketch.sketch.wires.iter().filter(|wire| ids.contains(&wire.id)) {
+                for &point in &wire.pts {
+                    bounds.add(point);
+                }
             }
         }
-        groups.entry(id).or_default().insert(wire.to_owned());
     }
     if factor != 1.0 {
         let shift = bounds.center() * (1.0 - factor);
@@ -1349,7 +1444,6 @@ fn edit_drawn(
         if factor != 1.0 {
             for (id, _) in picks {
                 if let Some(w) = sk.wires.iter_mut().find(|w| w.id == *id) {
-                    w.ink_width = w.ink_width.map(|width| solidcraft_sketch::scaled_ink_width(width, factor));
                     w.ink_diameter = w.ink_diameter.map(|d| (d * factor).clamp(1e-9, 1e9));
                 }
             }

@@ -764,6 +764,7 @@ pub struct SolveApp {
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
+    pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
@@ -1184,6 +1185,7 @@ impl SolveApp {
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,
+            ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
             remembered_commands: Vec::new(),
@@ -3125,7 +3127,10 @@ impl SolveApp {
                     return;
                 }
                 self.session.mark_sketch_entered_by_person();
-                t.brush.owns_sketch = true;
+            }
+            if grease_pencil::is_tool(t.kind) {
+                let Some(sketch) = self.session.active_sketch else { return };
+                self.ink_sketches.insert(self.session.uid, sketch);
             }
             t.classic = self.preferences.construction_line_classic;
             if t.classic && solidcraft_engine::cmd::construction_line_mode(id).is_some() {
@@ -3190,7 +3195,7 @@ impl SolveApp {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
             if self.session.has_selection()
-                && (matches!(t.kind, tools::Kind::Draw(_) | tools::Kind::Freehand) || crate::sketch_tools::is_drawing_tool(id))
+                && (matches!(t.kind, tools::Kind::Draw(_)) || grease_pencil::is_tool(t.kind) || crate::sketch_tools::is_drawing_tool(id))
             {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
@@ -3440,6 +3445,10 @@ impl SolveApp {
     }
 
     pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
+        self.open_sketch(id, placement, view, true);
+    }
+
+    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, turn: bool) {
         let activate = |app: &mut Self| {
             if let Some((component, path)) = placement {
                 let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
@@ -3478,7 +3487,9 @@ impl SolveApp {
         let opened_in = self.session.active_component;
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
-        self.look_at_opened_sketch(before);
+        if turn {
+            self.look_at_opened_sketch(before);
+        }
     }
 
     /// Make a component active again, in the placement it was active in.
@@ -3605,6 +3616,9 @@ impl SolveApp {
     }
 
     fn sketch_closed_in(&mut self, open: Option<u64>, owner: Option<u64>) {
+        if self.ink_sketches.get(&self.session.uid).copied() == open {
+            self.ink_sketches.remove(&self.session.uid);
+        }
         self.take_sketch_exit();
         self.tool = None;
         // A dialog whose command works only in a sketch (Offset, Mirror, Project...) has nothing

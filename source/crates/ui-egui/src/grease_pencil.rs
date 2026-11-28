@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+};
 
 use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
-use serde_json::json;
+use serde_json::{Value, json};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{DEFAULT_INK_WIDTH, MAX_FIT_POINTS};
+use solidcraft_engine::sketch::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS};
 use solidcraft_engine::{
     Sel,
     doc::{Mat, ModelState},
@@ -20,21 +23,33 @@ use crate::{
 };
 
 pub(crate) const COMMAND: &str = "sketch.grease_pencil";
+pub(crate) const ERASE: &str = "sketch.erase_ink";
+pub(crate) const EDIT: &str = "sketch.edit_ink";
 pub(crate) const SCALE: &str = "sketch.scale_ink";
+
+pub(crate) fn is_tool(kind: Kind) -> bool {
+    matches!(kind, Kind::Freehand | Kind::InkErase)
+}
+
+pub(crate) fn editing(app: &SolveApp) -> bool {
+    crate::workspace::focused_sketch(app).is_some_and(|sketch| {
+        app.ink_sketches.get(&app.session.uid) == Some(&sketch)
+            || app.session.doc.sketch(sketch).is_ok_and(|sk| sk.wires.iter().any(|wire| wire.ink_diameter.is_some()))
+    })
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Brush {
-    pub(crate) width: f32,
-    pub(crate) owns_sketch: bool,
+    pub(crate) diameter: f64,
+    erase: Option<BTreeSet<String>>,
     pub(crate) picking_color: bool,
     stroke: Option<Freehand>,
     depth: Option<Depth>,
-    pub(crate) hover_frame: Option<Mat>,
 }
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { width: DEFAULT_INK_WIDTH, owns_sketch: false, picking_color: false, stroke: None, depth: None, hover_frame: None }
+        Self { diameter: DEFAULT_INK_DIAMETER, erase: None, picking_color: false, stroke: None, depth: None }
     }
 }
 
@@ -52,14 +67,17 @@ impl Depth {
     }
 
     /// Mesh depth is enough for hover and preview. Refine B-rep depth once when saving.
-    fn resolve(&self, app: &SolveApp) -> Vec3 {
-        let Self::Face { point, body, face, ray: (origin, direction) } = self else { return self.point() };
+    fn resolve(&self, app: &SolveApp) -> Option<Vec3> {
+        let Self::Face { point, body, face, ray: (origin, direction) } = self else { return Some(self.point()) };
         let world = crate::open_meshing::shown_world(app);
-        let Some(body) = world.body(body).map(|b| &b.body).filter(|b| !b.is_mesh()) else { return *point };
+        let body = &world.body(body)?.body;
+        if body.is_mesh() {
+            return Some(*point);
+        }
         body.planar_face(*face)
             .and_then(|plane| plane.intersect_ray(*origin, *direction))
-            .or_else(|| body.fire_ray(*origin, *direction).ok().flatten().filter(|hit| hit.face == *face).map(|hit| hit.point))
-            .unwrap_or(*point)
+            .or_else(|| body.fire_ray(*origin, *direction).ok().flatten().map(|hit| hit.point))
+            .filter(|&point| crate::view_pick::section_keeps(&viewport::section_planes(app), point))
     }
 }
 
@@ -70,35 +88,56 @@ struct Freehand {
     points: Vec<Pos2>,
     tip: Pos2,
     spacing: f32,
-    width: f32,
     diameter: f64,
     color: Option<[u8; 3]>,
 }
 
-fn ink_color(rgb: Option<[u8; 3]>) -> Color32 {
+pub(crate) fn ink_color(rgb: Option<[u8; 3]>) -> Color32 {
     rgb.map_or_else(|| solidcraft_theme::Tokens::view().sketch, |[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
-/// Width in screen points at unit eye depth (or fixed screen points in orthographic view).
-pub(crate) fn ink_width(proj: &Proj, width: f32, diameter: Option<f64>) -> f32 {
-    if proj.cam.fov <= 0.0 {
-        return width;
+/// Positive widths are screen points. A negative value is projected at unit eye depth.
+pub(crate) fn render_width(proj: &Proj, diameter: f64, extra: f32) -> f32 {
+    let height = f64::from(proj.rect.height()).max(1.0);
+    let width = diameter * height / (2.0 * proj.cam.half_height()) + f64::from(extra);
+    if proj.cam.fov > 0.0 { -(width * proj.cam.distance) as f32 } else { width as f32 }
+}
+
+fn ink_width_at(proj: &Proj, width: f32, point: Vec3) -> f32 {
+    if width < 0.0 { -width / proj.vp.apply(point)[3].max(1e-6) as f32 } else { width }
+}
+
+/// The rail covers strokes half a point to 64 points wide at the view target.
+pub(crate) fn width_range(app: &SolveApp) -> RangeInclusive<f64> {
+    let mut cam = app.cam;
+    cam.fov = app.view_fov();
+    let height = app.viewport.rect.map_or(600.0, |rect| f64::from(rect.height()).max(1.0));
+    let mm_per_point = 2.0 * cam.half_height() / height;
+    (mm_per_point * 0.5).clamp(1e-9, 1e9)..=(mm_per_point * 64.0).clamp(1e-9, 1e9)
+}
+
+fn width_label(mm: f64) -> String {
+    if !(0.001..1e6).contains(&mm) {
+        return format!("{mm:.2e} mm");
     }
-    let world_per_point = 2.0 * proj.cam.half_height() / f64::from(proj.rect.height()).max(1.0);
-    (diameter.unwrap_or(f64::from(width) * world_per_point) / world_per_point * proj.cam.distance) as f32
+    format!("{} mm", egui::emath::format_with_decimals_in_range(mm, 0..=4))
 }
 
-pub(crate) fn ink_width_at(proj: &Proj, width: f32, point: Vec3) -> f32 {
-    if proj.cam.fov > 0.0 { (width / proj.vp.apply(point)[3].max(1e-6) as f32).min(1024.0) } else { width }
+pub(crate) fn width_slider(ui: &mut Ui, width: &mut f64, range: RangeInclusive<f64>) -> bool {
+    ui.label(solidcraft_ui_text::tr("ui.width"));
+    let response = crate::ui_kit::slider(ui, width, range, crate::ui_kit::Slider { format: width_label, logarithmic: true, ..Default::default() });
+    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    response.changed()
 }
 
-pub(crate) fn color_picker(ui: &mut Ui, choice: &mut Option<[u8; 3]>, picking: &mut bool) {
+pub(crate) fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, picking: &mut bool) -> Option<[u8; 3]> {
+    let mut choice = None;
     ui.label(solidcraft_ui_text::tr_label("Colour"));
     let t = solidcraft_theme::Tokens::get();
     let spacing = t.space_3;
     let side = ((ui.available_width() - spacing * 7.0) / 8.0).clamp(16.0, t.control_height);
     let size = egui::Vec2::splat(side);
-    let color = ink_color(*choice);
+    let color = ink_color(shown);
     let mut rgb = [color.r(), color.g(), color.b()];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = spacing;
@@ -125,7 +164,7 @@ pub(crate) fn color_picker(ui: &mut Ui, choice: &mut Option<[u8; 3]>, picking: &
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
             if response.clicked() {
                 rgb = swatch;
-                *choice = Some(swatch);
+                choice = Some(swatch);
                 *picking = false;
             }
         }
@@ -148,39 +187,41 @@ pub(crate) fn color_picker(ui: &mut Ui, choice: &mut Option<[u8; 3]>, picking: &
             *picking = false;
         }
         if custom.changed() {
-            *choice = Some(rgb);
+            choice = Some(rgb);
         }
     });
+    choice
 }
 
-fn picked_color(app: &SolveApp) -> Option<[u8; 3]> {
+fn sample_style(app: &SolveApp, ui: &Ui, proj: &Proj, inside: bool) -> Option<([u8; 3], Option<f64>)> {
+    if inside {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    brush_press(app, ui, proj, inside)?;
     let world = crate::open_meshing::shown_world(app);
-    let color = match app.viewport.hover.as_ref()? {
-        Hit::SketchCurve { sketch, id, .. } => ink_color(ink_wire(&world, *sketch, id)?.ink_color),
+    match app.viewport.hover.as_ref()? {
+        Hit::SketchCurve { sketch, id, .. } => {
+            let wire = ink_wire(&world, *sketch, id)?;
+            let (diameter, color) = stroke_edit(app).and_then(|edit| edit.preview(*sketch, wire)).unwrap_or((wire.ink_diameter?, wire.ink_color));
+            let color = ink_color(color);
+            Some(([color.r(), color.g(), color.b()], Some(diameter)))
+        }
         Hit::Face { body, index, .. } => {
             let body = world.body(body)?;
-            if let Some(look) = app.session.doc.model_face_look(body, *index) {
-                return Some(look.color);
-            }
-            solidcraft_theme::Tokens::get().body
+            let color = solidcraft_theme::Tokens::get().body;
+            let rgb = app.session.doc.model_face_look(body, *index).map_or([color.r(), color.g(), color.b()], |look| look.color);
+            Some((rgb, None))
         }
-        _ => return None,
-    };
-    Some([color.r(), color.g(), color.b()])
+        _ => None,
+    }
 }
 
-/// Each stroke uses the depth chosen before it starts.
-pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool, navigating: bool) {
-    let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Freehand) else { return };
-    if navigating || !ui.input(|i| i.focused) {
-        if let Some(tool) = app.tool.as_mut() {
-            tool.brush.stroke = None;
-        }
-        return;
-    }
-    let width = tool.brush.width;
-    let color = app.ink_color;
-    let press = ui.input(|i| {
+pub(crate) fn edit_picking(app: &SolveApp) -> bool {
+    stroke_edit(app).is_some_and(|edit| edit.picking_color)
+}
+
+fn brush_press(app: &SolveApp, ui: &Ui, proj: &Proj, inside: bool) -> Option<Pos2> {
+    ui.input(|i| {
         i.events.iter().find_map(|event| match *event {
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
                 if inside && proj.rect.contains(pos) && !crate::shell::covered(app, pos) =>
@@ -189,38 +230,63 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
             }
             _ => None,
         })
-    });
-    if tool.brush.picking_color {
-        if inside {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    })
+}
+
+/// Each stroke uses the depth chosen before it starts.
+pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool, navigating: bool) {
+    if edit_picking(app) {
+        if !navigating && ui.input(|i| i.focused) {
+            let style = sample_style(app, ui, proj, inside);
+            if let Some((color, diameter)) = style
+                && let Some(crate::dialogs::Kind::EditInk(edit)) = app.dialog.as_mut().map(|d| &mut d.kind)
+            {
+                edit.color = Some(color);
+                edit.diameter = diameter.or(edit.diameter);
+                edit.picking_color = false;
+            }
         }
-        if press.is_some()
-            && let Some(color) = picked_color(app)
+        return;
+    }
+    if app.tool.as_ref().is_some_and(|tool| tool.kind == Kind::InkErase) {
+        erase_input(app, ui, proj, inside, navigating);
+        return;
+    }
+    let Some(tool) = app.tool.as_ref().filter(|tool| tool.kind == Kind::Freehand) else { return };
+    if navigating || !ui.input(|i| i.focused) {
+        if let Some(tool) = app.tool.as_mut() {
+            tool.brush.stroke = None;
+        }
+        return;
+    }
+    let diameter = tool.brush.diameter;
+    let color = app.ink_color;
+    if tool.brush.picking_color {
+        if let Some((color, diameter)) = sample_style(app, ui, proj, inside)
             && let Some(tool) = app.tool.as_mut()
         {
             app.ink_color = Some(color);
+            if let Some(diameter) = diameter {
+                tool.brush.diameter = diameter;
+            }
             tool.brush.picking_color = false;
         }
         return;
     }
+    let depth = tool.brush.depth.as_ref().map_or(proj.cam.target, Depth::point);
     if inside {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            let width = ink_width_at(proj, render_width(proj, diameter, 0.0), depth).min(1024.0);
             let t = solidcraft_theme::Tokens::view();
             ui.painter().circle_stroke(pos, width * 0.5, Stroke::new(2.0, t.sketch_halo));
             ui.painter().circle_stroke(pos, width * 0.5, Stroke::new(1.0, ink_color(color)));
         }
     }
-    let mut start = press.and_then(|pos| {
+    let mut start = brush_press(app, ui, proj, inside).map(|pos| {
         let (x, y, _) = proj.cam.basis();
-        let plane = Plane { origin: tool.brush.depth.as_ref().map_or(proj.cam.target, Depth::point), x, y };
-        let (origin, direction) = proj.ray(pos);
-        plane.intersect_ray(origin, direction).map(|point| {
-            let mm_per_point = 2.0 * proj.cam.half_height() / f64::from(proj.rect.height()).max(1.0);
-            let ratio = if proj.cam.fov > 0.0 { proj.vp.apply(point)[3] / proj.cam.distance } else { 1.0 };
-            let diameter = (f64::from(width) * mm_per_point * ratio).clamp(1e-9, 1e9);
-            Freehand { plane, view: *proj, points: vec![pos], tip: pos, spacing: 4.0, width, diameter, color }
-        })
+        let plane = Plane { origin: depth, x, y };
+        Freehand { plane, view: *proj, points: vec![pos], tip: pos, spacing: 4.0, diameter, color }
     });
     let Some(tool) = app.tool.as_mut() else { return };
     if tool.brush.stroke.as_ref().is_some_and(|s| s.view.cam != proj.cam || s.view.rect != proj.rect) {
@@ -251,7 +317,11 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     });
     if let Some(mut stroke) = finished.filter(|stroke| stroke.points.len() >= 2) {
         if let Some(depth) = tool.brush.depth.take() {
-            stroke.plane.origin = depth.resolve(app);
+            let Some(origin) = depth.resolve(app) else {
+                app.set_status(solidcraft_ui_text::tr("sketch.grease_pencil.depth_lost"), true);
+                return;
+            };
+            stroke.plane.origin = origin;
         }
         if let Some(tool) = app.tool.as_mut() {
             tool.brush.depth = Some(Depth::Point(stroke.plane.origin));
@@ -261,6 +331,47 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                 Ok(_) => app.set_tool_hint(crate::tools::hint(COMMAND)),
                 Err(error) => app.set_status(error, true),
             }
+        }
+    }
+}
+
+pub(crate) fn pending_erase(app: &SolveApp) -> Option<(u64, &BTreeSet<String>)> {
+    let tool = app.tool.as_ref().filter(|tool| tool.kind == Kind::InkErase)?;
+    Some((crate::sketch_view::active_sketch(app)?, tool.brush.erase.as_ref()?))
+}
+
+fn erase_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, inside: bool, navigating: bool) {
+    let Some(sketch) = crate::workspace::focused_sketch(app) else { return };
+    let focused = ui.input(|i| i.focused);
+    let press = brush_press(app, ui, proj, inside);
+    let hit = app.viewport.hover.as_ref().and_then(|hit| match hit {
+        Hit::SketchCurve { sketch: owner, id, .. } if inside && *owner == sketch => Some(id.clone()),
+        _ => None,
+    });
+    let Some(tool) = app.tool.as_mut() else { return };
+    if navigating || !focused {
+        tool.brush.erase = None;
+        return;
+    }
+    if inside {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    let (pressed, released, down) =
+        ui.input(|i| (i.pointer.button_pressed(PointerButton::Primary), i.pointer.button_released(PointerButton::Primary), i.pointer.primary_down()));
+    if pressed {
+        tool.brush.erase = press.map(|_| BTreeSet::new());
+    }
+    let Some(strokes) = &mut tool.brush.erase else { return };
+    if let Some(id) = hit
+        && strokes.insert(id)
+    {
+        ui.ctx().request_repaint();
+    }
+    if released || !down {
+        let strokes = tool.brush.erase.take().unwrap_or_default();
+        if released && !strokes.is_empty() {
+            let items: Vec<_> = strokes.into_iter().map(|id| Sel::ExternalSketchCurve { sketch, id }).collect();
+            crate::delete::request(app, json!({"items": items}));
         }
     }
 }
@@ -276,13 +387,14 @@ impl Freehand {
             })
             .collect();
         // Keep the visible shape while avoiding redundant spline spans.
-        let tolerance = 0.75 * self.diameter / f64::from(self.width);
+        let points_per_mm = ink_width_at(&self.view, render_width(&self.view, 1.0, 0.0), self.plane.origin);
+        let tolerance = 0.75 / f64::from(points_per_mm.max(1e-6));
         let mut points = crate::edge_detail::simplify(&points, tolerance);
         points.dedup_by(|a, b| a.dist(*b) < 1e-9);
         (points.len() >= 2).then(|| {
             json!({
                 "points": points.into_iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>(),
-                "width": self.width, "diameter": self.diameter, "color": self.color,
+                "diameter": self.diameter, "color": self.color,
             })
         })
     }
@@ -312,37 +424,38 @@ impl Brush {
     pub(crate) fn paint(&self, painter: &egui::Painter) {
         let Some(stroke) = &self.stroke else { return };
         let color = ink_color(stroke.color);
+        let width = ink_width_at(&stroke.view, render_width(&stroke.view, stroke.diameter, 0.0), stroke.plane.origin).min(1024.0);
         let mut screen = stroke.points.clone();
         if screen.last() != Some(&stroke.tip) {
             screen.push(stroke.tip);
         }
         for &end in screen.first().into_iter().chain(screen.last()) {
-            painter.circle_filled(end, stroke.width * 0.5, color);
+            painter.circle_filled(end, width * 0.5, color);
         }
         if screen.len() >= 2 {
-            painter.add(Shape::line(screen, Stroke::new(stroke.width, color)));
+            painter.add(Shape::line(screen, Stroke::new(width, color)));
         }
     }
 }
 
 /// Only a hit updates the depth. Moving into empty space clears the highlight.
 pub(crate) fn depth_hover(app: &mut SolveApp, proj: &Proj, pos: Option<Pos2>, ctx: &egui::Context) -> Option<Hit> {
-    let tool = app.tool.as_ref()?;
-    let sample = pos.filter(|_| tool.brush.stroke.is_none());
-    let target = sample.and_then(|pos| depth_at(app, proj, pos, ctx));
-    let brush = &mut app.tool.as_mut()?.brush;
-    brush.hover_frame = None;
-    let ((hit, frame), pos) = target.zip(sample)?;
-    brush.depth = match &hit {
-        Hit::Face { body, index, point } => Some(Depth::Face { point: *point, body: body.clone(), face: *index, ray: proj.ray(pos) }),
-        Hit::SketchCurve { point, .. } => Some(Depth::Point(*point)),
-        _ => return None,
-    };
-    brush.hover_frame = frame;
+    let sample = pos.filter(|_| app.tool.as_ref().is_none_or(|tool| tool.brush.stroke.is_none()));
+    let erase = app.tool.as_ref().filter(|tool| tool.kind == Kind::InkErase).and_then(|_| crate::workspace::focused_sketch(app));
+    let target = sample.and_then(|pos| depth_at(app, proj, pos, ctx, erase));
+    app.viewport.ink_hover_frame = target.as_ref().and_then(|(_, frame)| *frame);
+    let ((hit, _), pos) = target.zip(sample)?;
+    if let Some(tool) = &mut app.tool {
+        tool.brush.depth = match &hit {
+            Hit::Face { body, index, point } => Some(Depth::Face { point: *point, body: body.clone(), face: *index, ray: proj.ray(pos) }),
+            Hit::SketchCurve { point, .. } => Some(Depth::Point(*point)),
+            _ => return None,
+        };
+    }
     Some(hit)
 }
 
-fn depth_at(app: &SolveApp, proj: &Proj, pos: Pos2, ctx: &egui::Context) -> Option<(Hit, Option<Mat>)> {
+fn depth_at(app: &SolveApp, proj: &Proj, pos: Pos2, ctx: &egui::Context, erase: Option<u64>) -> Option<(Hit, Option<Mat>)> {
     let world = crate::open_meshing::shown_world(app);
     let section = viewport::section_planes(app);
     let face = crate::view_pick::brush_face(app, &world, proj, pos, &section, ctx)?;
@@ -351,58 +464,133 @@ fn depth_at(app: &SolveApp, proj: &Proj, pos: Pos2, ctx: &egui::Context) -> Opti
         Some(Hit::Face { point, .. }) => Some(point.dot(back)),
         _ => None,
     };
-    if let Some((hit, frame)) = nearby_ink(app, &world, proj, pos, |point, through| {
-        through || (crate::view_pick::section_keeps(&section, point) && face_depth.is_none_or(|depth| depth - point.dot(back) <= 1e-6))
+    if let Some((hit, frame)) = nearby_ink(app, &world, proj, pos, 2.0, erase, |point| {
+        crate::view_pick::section_keeps(&section, point) && face_depth.is_none_or(|depth| depth - point.dot(back) <= 1e-6)
     }) {
         return Some((hit, Some(frame)));
     }
-    face.map(|hit| (hit, None))
+    face.filter(|_| erase.is_none()).map(|hit| (hit, None))
 }
 
-fn nearby_ink(app: &SolveApp, world: &ModelState, proj: &Proj, pos: Pos2, visible: impl Fn(Vec3, bool) -> bool) -> Option<(Hit, Mat)> {
-    use crate::viewport::{ray_segment_closest, sketch_frames};
-    use solidcraft_engine::{doc::apply_point, view::sketch_shown};
+#[derive(Default)]
+pub(crate) struct InkPickCache {
+    key: u64,
+    world: std::sync::Weak<ModelState>,
+    strokes: Vec<ScreenStroke>,
+}
 
-    let back = proj.cam.back();
-    let mut best = None;
-    let mut rank = (2.0, f64::INFINITY);
-    for ss in &world.sketches {
-        if ss.sketch.wires.is_empty() {
-            continue;
+struct ScreenStroke {
+    sketch: u64,
+    wire: String,
+    straight: bool,
+    frame: Mat,
+    bounds: egui::Rect,
+    segments: Vec<[ScreenPoint; 2]>,
+}
+
+#[derive(Clone, Copy)]
+struct ScreenPoint {
+    world: Vec3,
+    screen: Pos2,
+    radius: f32,
+}
+
+impl InkPickCache {
+    fn update(&mut self, app: &SolveApp, world: &std::sync::Arc<ModelState>, proj: &Proj) {
+        use std::hash::{Hash, Hasher};
+        let session = &app.session;
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        crate::sketch_display::projection_key(proj, 1.0).hash(&mut key);
+        session.active_component.hash(&mut key);
+        session.active_occurrence_path.hash(&mut key);
+        session.active_sketch.hash(&mut key);
+        session.visibility.hidden_sketches.hash(&mut key);
+        session.visibility.shown_sketches.hash(&mut key);
+        session.visibility.hidden_folders.hash(&mut key);
+        session.visibility.hidden_occurrences.hash(&mut key);
+        let key = key.finish();
+        if self.key == key && self.world.as_ptr() == std::sync::Arc::as_ptr(world) {
+            return;
         }
-        let id = ss.feature;
-        let frames = sketch_frames(app, world, id, sketch_shown(&app.session, id));
-        let through =
-            proj.cam.fov <= 0.0 && (crate::sketch_view::active_sketch(app) == Some(id) || app.preferences.reference_geometry_through_bodies);
-        for frame in &frames {
-            for wire in &ss.sketch.wires {
-                let Some(width) = wire.ink_width else { continue };
-                let width = ink_width(proj, width, wire.ink_diameter);
-                let mut previous = None;
-                for &p in &wire.pts {
-                    let p = apply_point(frame, p);
-                    let end = proj.to_screen(p).map(|screen| (p, screen, ink_width_at(proj, width, p)));
-                    let Some(((a, sa, wa), (b, sb, wb))) = std::mem::replace(&mut previous, end).zip(end) else { continue };
-                    let line = sb - sa;
-                    let t = ((pos - sa).dot(line) / line.length_sq().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
-                    let screen = sa + line * t;
-                    let drawn_width = (1.0 - t) * wa + t * wb;
-                    let gap = (pos.distance(screen) - drawn_width * 0.5).max(0.0);
-                    if gap > rank.0 || !proj.rect.contains(screen) {
-                        continue;
+        self.key = key;
+        self.world = std::sync::Arc::downgrade(world);
+        self.strokes.clear();
+        for ss in &world.sketches {
+            if !ss.sketch.wires.iter().any(|wire| wire.ink_diameter.is_some()) {
+                continue;
+            }
+            let sketch = ss.feature;
+            let frames = viewport::sketch_frames(app, world, sketch, solidcraft_engine::view::sketch_shown(session, sketch));
+            for frame in frames {
+                for wire in &ss.sketch.wires {
+                    let Some(diameter) = wire.ink_diameter else { continue };
+                    let width = render_width(proj, diameter, 0.0);
+                    let at = |&world| {
+                        let world = solidcraft_engine::doc::apply_point(&frame, world);
+                        let screen = proj.to_screen(world)?;
+                        Some(ScreenPoint { world, screen, radius: ink_width_at(proj, width, world).min(1024.0) * 0.5 })
+                    };
+                    let mut bounds = egui::Rect::NOTHING;
+                    let mut previous = None;
+                    let mut segments = Vec::new();
+                    for point in wire.pts.iter().map(at) {
+                        if let Some((a, b)) = std::mem::replace(&mut previous, point).zip(point) {
+                            bounds = bounds.union(egui::Rect::from_two_pos(a.screen, b.screen).expand(a.radius.max(b.radius)));
+                            segments.push([a, b]);
+                        }
                     }
-                    let (origin, dir) = proj.ray(screen);
-                    let point = ray_segment_closest(origin, dir, a, b);
-                    let next = (gap, -point.dot(back));
-                    if next < rank && visible(point, through) {
-                        best = Some((id, wire, point, *frame));
-                        rank = next;
+                    if !segments.is_empty() {
+                        self.strokes.push(ScreenStroke { sketch, wire: wire.id.clone(), straight: wire.fit.len() == 2, frame, bounds, segments });
                     }
                 }
             }
         }
     }
-    best.map(|(sketch, wire, point, frame)| (Hit::SketchCurve { sketch, id: wire.id.clone(), straight: wire.fit.len() == 2, point }, frame))
+}
+
+/// The visible stroke nearest the pointer. Intersecting ink takes the frontmost depth;
+/// a stroke just outside its width is only eligible within the pick tolerance.
+pub(crate) fn nearby_ink(
+    app: &SolveApp,
+    world: &std::sync::Arc<ModelState>,
+    proj: &Proj,
+    pos: Pos2,
+    tolerance: f32,
+    only: Option<u64>,
+    visible: impl Fn(Vec3) -> bool,
+) -> Option<(Hit, Mat)> {
+    let mut cache = app.viewport.ink_pick.lock().ok()?;
+    cache.update(app, world, proj);
+    let back = proj.cam.back();
+    let mut best = None;
+    let mut rank = (tolerance, f64::INFINITY);
+    let erased = pending_erase(app);
+    for stroke in &cache.strokes {
+        if only.is_some_and(|sketch| stroke.sketch != sketch)
+            || erased.is_some_and(|(sketch, ids)| sketch == stroke.sketch && ids.contains(&stroke.wire))
+            || !stroke.bounds.expand(rank.0).contains(pos)
+        {
+            continue;
+        }
+        for &[a, b] in &stroke.segments {
+            let line = b.screen - a.screen;
+            let t = ((pos - a.screen).dot(line) / line.length_sq().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+            let screen = a.screen + line * t;
+            let radius = egui::lerp(a.radius..=b.radius, t);
+            let gap = (pos.distance(screen) - radius).max(0.0);
+            if gap > rank.0 {
+                continue;
+            }
+            let (o, d) = proj.ray(screen);
+            let point = viewport::ray_segment_closest(o, d, a.world, b.world);
+            let next = (gap, -point.dot(back));
+            if next < rank && visible(point) {
+                best = Some((stroke, point));
+                rank = next;
+            }
+        }
+    }
+    best.map(|(stroke, point)| (Hit::SketchCurve { sketch: stroke.sketch, id: stroke.wire.clone(), straight: stroke.straight, point }, stroke.frame))
 }
 
 pub(crate) fn selected_strokes(app: &SolveApp) -> Option<Vec<serde_json::Value>> {
@@ -420,6 +608,80 @@ pub(crate) fn selected_strokes(app: &SolveApp) -> Option<Vec<serde_json::Value>>
         .collect()
 }
 
+pub(crate) fn stroke_edit(app: &SolveApp) -> Option<&EditStroke> {
+    let crate::dialogs::Kind::EditInk(edit) = &app.dialog.as_ref()?.kind else { return None };
+    Some(edit)
+}
+
+#[derive(Clone, Debug)]
+pub struct EditStroke {
+    strokes: BTreeMap<u64, BTreeSet<String>>,
+    initial_width: f64,
+    width_range: RangeInclusive<f64>,
+    initial_color: Option<[u8; 3]>,
+    diameter: Option<f64>,
+    color: Option<[u8; 3]>,
+    picking_color: bool,
+}
+
+impl EditStroke {
+    pub(crate) fn selected(app: &SolveApp) -> Option<Self> {
+        let world = crate::open_meshing::shown_world(app);
+        let (_, first) = selected_ink(&world, app.session.selection.first()?)?;
+        let mut strokes = BTreeMap::<_, BTreeSet<_>>::new();
+        let initial_width = first.ink_diameter?;
+        let (mut min, mut max) = (initial_width, initial_width);
+        for sel in &app.session.selection {
+            let (sketch, wire) = selected_ink(&world, sel)?;
+            let diameter = wire.ink_diameter?;
+            min = min.min(diameter);
+            max = max.max(diameter);
+            strokes.entry(sketch).or_default().insert(wire.id.clone());
+        }
+        Some(Self {
+            strokes,
+            initial_width,
+            width_range: min..=max,
+            initial_color: first.ink_color,
+            diameter: None,
+            color: None,
+            picking_color: false,
+        })
+    }
+
+    pub(crate) fn show(&mut self, app: &SolveApp, ui: &mut Ui) {
+        let mut width = self.diameter.unwrap_or(self.initial_width);
+        let range = width_range(app);
+        let range = range.start().min(*self.width_range.start())..=range.end().max(*self.width_range.end());
+        if width_slider(ui, &mut width, range) {
+            self.diameter = Some(width);
+        }
+        if let Some(color) = color_picker(ui, self.color.or(self.initial_color), &mut self.picking_color) {
+            self.color = Some(color);
+        }
+    }
+
+    pub(crate) fn preview(&self, sketch: u64, wire: &Wire) -> Option<(f64, Option<[u8; 3]>)> {
+        self.strokes.get(&sketch)?.contains(&wire.id).then_some(())?;
+        Some((self.diameter.or(wire.ink_diameter)?, self.color.or(wire.ink_color)))
+    }
+
+    pub(crate) fn hash_preview(&self, key: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.strokes.hash(key);
+        self.diameter.map(f64::to_bits).hash(key);
+        self.color.hash(key);
+    }
+
+    pub(crate) fn params(&self) -> Option<Value> {
+        if self.diameter.is_none() && self.color.is_none() {
+            return None;
+        }
+        let strokes: Vec<_> = self.strokes.iter().flat_map(|(sketch, ids)| ids.iter().map(move |id| json!({"sketch": sketch, "wire": id}))).collect();
+        Some(json!({"strokes": strokes, "diameter": self.diameter, "color": self.color}))
+    }
+}
+
 fn selected_ink<'a>(world: &'a ModelState, sel: &Sel) -> Option<(u64, &'a Wire)> {
     let Sel::ExternalSketchCurve { sketch, id } = sel else { return None };
     Some((*sketch, ink_wire(world, *sketch, id)?))
@@ -427,7 +689,7 @@ fn selected_ink<'a>(world: &'a ModelState, sel: &Sel) -> Option<(u64, &'a Wire)>
 
 pub(crate) fn ink_wire<'a>(world: &'a ModelState, sketch: u64, id: &str) -> Option<&'a Wire> {
     let sk = &world.sketch(sketch)?.sketch;
-    sk.wires.get(sk.wire_index(id)?).filter(|wire| wire.ink_width.is_some())
+    sk.wires.get(sk.wire_index(id)?).filter(|wire| wire.ink_diameter.is_some())
 }
 
 pub(crate) struct Move {
