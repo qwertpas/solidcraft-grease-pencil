@@ -764,6 +764,7 @@ pub struct SolveApp {
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
+    pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
@@ -862,6 +863,7 @@ pub struct SolveApp {
     pub last_command: Option<(String, String)>,
     /// Bodies copied with Copy (by name), pasted into the active component by Paste.
     pub copied_bodies: Vec<String>,
+    pub(crate) copied_ink: Vec<solidcraft_engine::schema::sketch_3d::CopiedInk>,
     /// Text a copy left for the system clipboard, written on the next frame (so a paste event
     /// follows: the window system sends one only while the clipboard holds text).
     pub(crate) clipboard_text: Option<String>,
@@ -1185,6 +1187,7 @@ impl SolveApp {
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,
+            ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
@@ -1235,6 +1238,7 @@ impl SolveApp {
             apply_gate: None,
             last_command: None,
             copied_bodies: Vec::new(),
+            copied_ink: Vec::new(),
             clipboard_text: None,
             copied_placements: Vec::new(),
             cut: Default::default(),

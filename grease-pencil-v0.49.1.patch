@@ -1,14 +1,15 @@
 diff --git a/assets/locales/pending/grease-pencil.json b/assets/locales/pending/grease-pencil.json
 new file mode 100644
-index 00000000..cb80ca5b
+index 00000000..264b0ddc
 --- /dev/null
 +++ b/assets/locales/pending/grease-pencil.json
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +{
 +  "en": {
 +    "cmd.sketch.edit_ink": "Edit Stroke",
 +    "cmd.sketch.erase_ink": "Grease Eraser",
 +    "cmd.sketch.grease_pencil": "Grease Pencil",
++    "cmd.sketch.paste_ink": "Paste Strokes",
 +    "cmd.sketch.scale_ink": "Scale Strokes",
 +    "help.sketch.grease_pencil": "Draw freehand strokes in 3D. Hover over a body or stroke to set the drawing depth.",
 +    "help.sketch.scale_ink": "Scale the selected Grease Pencil strokes uniformly around their center.",
@@ -194,7 +195,7 @@ index 8a6c4b98..899955cb 100644
      let preserve = match p.get("preserve_projection_link") {
          None => false,
 diff --git a/crates/engine/src/cmd/sketch_3d.rs b/crates/engine/src/cmd/sketch_3d.rs
-index 45a731a5..be86ddd9 100644
+index 45a731a5..03649979 100644
 --- a/crates/engine/src/cmd/sketch_3d.rs
 +++ b/crates/engine/src/cmd/sketch_3d.rs
 @@ -8,6 +8,8 @@
@@ -214,7 +215,7 @@ index 45a731a5..be86ddd9 100644
 -    OnPlaneParams, OnPlaneResult, POINT3_MUST, Point3dParams, Point3dResult, Spline3dParams, point3_coordinates,
 +    AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Curves3dResult, EditInkParams, EraseInkParams,
 +    GreasePencilParams, InkEditResult, Line3dParams, Move3dParams, Move3dResult, MoveInkParams, OnPlaneParams, OnPlaneResult, POINT3_MUST,
-+    Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams, point3_coordinates,
++    PasteInkParams, PasteInkResult, Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams, point3_coordinates,
  };
  use crate::schema::sketch_dimension::DimensionResult;
  use crate::schema::{TypedContract, output_schema_for};
@@ -226,7 +227,7 @@ index 45a731a5..be86ddd9 100644
  const CONTROL_SPLINE3D_CONTRACT: TypedContract<ControlSpline3dParams> = TypedContract::new();
  const ARC3D_CONTRACT: TypedContract<Arc3dParams> = TypedContract::new();
  const POINT3D_CONTRACT: TypedContract<Point3dParams> = TypedContract::new();
-@@ -36,6 +40,33 @@ const ALONG_AXIS_CONTRACT: TypedContract<AlongAxisParams> = TypedContract::new()
+@@ -36,6 +40,38 @@ const ALONG_AXIS_CONTRACT: TypedContract<AlongAxisParams> = TypedContract::new()
  const ON_PLANE_CONTRACT: TypedContract<OnPlaneParams> = TypedContract::new();
  
  pub static COMMANDS: &[CommandSpec] = &[
@@ -236,6 +237,11 @@ index 45a731a5..be86ddd9 100644
 +        .contract(&GREASE_PENCIL_CONTRACT)
 +        .output(output_schema_for::<Curves3dResult>)
 +        .params("points: [[x,y,z]…] world fit points in mm; diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
++    CommandSpec::new("sketch.paste_ink", "Paste Strokes", crate::checked!("sketch.paste_ink", paste_ink))
++        .icon("paste")
++        .contract(&TypedContract::<PasteInkParams>::new())
++        .output(output_schema_for::<PasteInkResult>)
++        .params("strokes: [{points: world fit points in mm, diameter: width in mm, color?: sRGB bytes}]; sketch?: target (default: active sketch, or a new sketch). Pastes and selects the strokes in one undo step."),
 +    CommandSpec::new("sketch.erase_ink", "Grease Eraser", crate::checked!("sketch.erase_ink", erase_ink))
 +        .icon("delete")
 +        .key("Shift+G")
@@ -260,7 +266,7 @@ index 45a731a5..be86ddd9 100644
      CommandSpec::new("sketch.line3d", "3D Line", crate::checked!("sketch.line3d", line3d))
          .icon("line")
          .enabled(in_sketch_3d)
-@@ -234,15 +265,213 @@ fn line3d(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -234,15 +270,257 @@ fn line3d(s: &mut Session, p: &Value) -> Result<Value> {
  }
  
  fn spline3d(s: &mut Session, p: &Value) -> Result<Value> {
@@ -290,12 +296,7 @@ index 45a731a5..be86ddd9 100644
 +    let points = points3(s, cmd, &inputs, &inverse)?;
 +    let fitted: Vec<_> = points.iter().map(|(point, _)| *point).collect();
 +    let ((id, constraints), info) = edit(s, p, cmd, false, |sk, _| {
-+        let id = sk.add_drawn_wire_in(&fitted, WireSpace::Component)?;
-+        sk.view.three_d = true;
-+        if let Some(wire) = sk.wires.last_mut() {
-+            wire.ink_diameter = Some(diameter);
-+            wire.ink_color = color;
-+        }
++        let id = add_ink(sk, &fitted, diameter, color)?;
 +        // Ink has no automatic joints. Only positions explicitly set by expressions are held.
 +        let held: Vec<_> = points
 +            .into_iter()
@@ -306,6 +307,55 @@ index 45a731a5..be86ddd9 100644
 +        Ok((id, constraints))
 +    })?;
 +    reply(cmd, Curves3dResult { curves: vec![id], sketch: info, constraints, created: None, param_warnings: Vec::new() })
++}
++
++fn add_ink(sketch: &mut solidcraft_sketch::Sketch, points: &[Vec3], diameter: f64, color: Option<[u8; 3]>) -> Result<String> {
++    let id = sketch.add_drawn_wire_in(points, WireSpace::Component)?;
++    sketch.view.three_d = true;
++    if let Some(wire) = sketch.wires.last_mut() {
++        wire.ink_diameter = Some(diameter);
++        wire.ink_color = color;
++    }
++    Ok(id)
++}
++
++fn paste_ink(s: &mut Session, p: &Value) -> Result<Value> {
++    let cmd = "sketch.paste_ink";
++    let params: PasteInkParams = serde_json::from_value(p.clone()).map_err(|err| bad(cmd, err.to_string()))?;
++    let existing = if params.sketch.is_some() || s.active_sketch.is_some() { Some(sketch_store::target(s, p, cmd)?) } else { None };
++    let (mut sketch, inverse) = if let Some(id) = existing {
++        (sketch_store::read(&s.doc, id)?.clone(), inverse_owner_frame(s, p, cmd)?)
++    } else {
++        let inverse =
++            solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "the component placement is not invertible"))?;
++        (solidcraft_sketch::Sketch::new(), inverse)
++    };
++    if !(1..=crate::params::MAX_STRING_LIST).contains(&params.strokes.len()) {
++        return Err(bad(cmd, "give at least one stroke"));
++    }
++    let mut strokes = Vec::with_capacity(params.strokes.len());
++    for stroke in params.strokes {
++        if !(2..=solidcraft_sketch::MAX_FIT_POINTS).contains(&stroke.points.len()) || !(1e-9..=1e9).contains(&stroke.diameter) {
++            return Err(bad(cmd, "a stroke needs 2 to 500 points and a valid diameter"));
++        }
++        let points: Vec<_> = stroke.points.iter().map(|&[x, y, z]| solidcraft_doc::apply_point(&inverse, Vec3::new(x, y, z))).collect();
++        strokes.push(add_ink(&mut sketch, &points, stroke.diameter, stroke.color)?);
++    }
++    let sketch = if let Some(id) = existing {
++        sketch_store::write(s.doc_mut(), id, sketch)?;
++        id
++    } else {
++        let plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
++        let component = s.active_component;
++        let feature = solidcraft_doc::FeatureKind::Sketch { plane, sketch };
++        let id = s.doc_mut().add_feature(feature, None)?;
++        if let Some(feature) = s.doc_mut().feature_mut(id) {
++            feature.component = component;
++        }
++        id
++    };
++    s.selection = strokes.iter().map(|id| crate::Sel::ExternalSketchCurve { sketch, id: id.clone() }).collect();
++    reply(cmd, PasteInkResult { sketch, strokes })
 +}
 +
 +fn move_ink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -477,7 +527,7 @@ index 45a731a5..be86ddd9 100644
      })
  }
  
-@@ -253,14 +482,13 @@ fn drawn_spline(
+@@ -253,14 +531,13 @@ fn drawn_spline(
      p: &Value,
      cmd: &'static str,
      min: usize,
@@ -493,7 +543,7 @@ index 45a731a5..be86ddd9 100644
          let at: Vec<Vec3> = pts.iter().map(|(at, _)| *at).collect();
          let id = add(sk, &at)?;
          let held: Vec<(WirePoint, Option<PointExprs3>)> =
-@@ -1177,6 +1405,20 @@ pub(super) fn move_drawn(
+@@ -1177,6 +1454,20 @@ pub(super) fn move_drawn(
          x: solidcraft_doc::apply_vector(&inverse, world.x),
          y: solidcraft_doc::apply_vector(&inverse, world.y),
      };
@@ -514,7 +564,7 @@ index 45a731a5..be86ddd9 100644
      edit(s, p, cmd, false, |sk, _| {
          let mut moves = Vec::new();
          for (wire, index) in picks {
-@@ -1185,17 +1427,13 @@ pub(super) fn move_drawn(
+@@ -1185,17 +1476,13 @@ pub(super) fn move_drawn(
                  .and_then(|w| sk.wires.get(w))
                  .filter(|w| !w.fit.is_empty() && w.link.is_none())
                  .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
@@ -534,7 +584,7 @@ index 45a731a5..be86ddd9 100644
              moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
          }
          if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
-@@ -1203,6 +1441,13 @@ pub(super) fn move_drawn(
+@@ -1203,6 +1490,13 @@ pub(super) fn move_drawn(
          }
          let held_before = sk.wire_constraints_holding();
          sk.move_drawn_points(&moves)?;
@@ -616,7 +666,7 @@ index 07a69849..03bf6fb5 100644
      pub link: Option<String>,
      /// For an exact circular arc: its geometry; `null` otherwise.
 diff --git a/crates/engine/src/schema/sketch_3d.rs b/crates/engine/src/schema/sketch_3d.rs
-index 88f62a27..cf8f13be 100644
+index 88f62a27..329892ef 100644
 --- a/crates/engine/src/schema/sketch_3d.rs
 +++ b/crates/engine/src/schema/sketch_3d.rs
 @@ -17,6 +17,7 @@ use serde_json::{Value, json};
@@ -627,7 +677,7 @@ index 88f62a27..cf8f13be 100644
  use super::motion::require;
  use super::sketch_ends::SketchTarget;
  use super::sketch_shapes::Created;
-@@ -54,6 +55,84 @@ pub struct Spline3dParams {
+@@ -54,6 +55,109 @@ pub struct Spline3dParams {
      pub sketch: Option<SketchTarget>,
  }
  
@@ -649,6 +699,31 @@ index 88f62a27..cf8f13be 100644
 +    /// Opaque sRGB color as three bytes. Defaults to the theme's sketch color.
 +    #[serde(default)]
 +    pub color: Option<[u8; 3]>,
++}
++
++/// A copied stroke in world coordinates, independent of its source sketch.
++#[derive(Clone, Debug, Deserialize, serde::Serialize, JsonSchema)]
++#[serde(deny_unknown_fields)]
++pub struct CopiedInk {
++    #[schemars(length(min = 2, max = 500))]
++    pub points: Vec<[f64; 3]>,
++    #[schemars(range(min = 1e-9, max = 1e9))]
++    pub diameter: f64,
++    pub color: Option<[u8; 3]>,
++}
++
++#[derive(Debug, Deserialize, JsonSchema)]
++#[serde(deny_unknown_fields)]
++pub struct PasteInkParams {
++    #[schemars(length(min = 1, max = 10000))]
++    pub strokes: Vec<CopiedInk>,
++    pub sketch: Option<SketchTarget>,
++}
++
++#[derive(Debug, serde::Serialize, JsonSchema)]
++pub struct PasteInkResult {
++    pub sketch: u64,
++    pub strokes: Vec<String>,
 +}
 +
 +/// Translate one or more finished Grease Pencil strokes in world coordinates.
@@ -884,7 +959,7 @@ index 4f3787c4..9b0b0ae4 100644
      "sketch.slot.arc_three_point",
      "sketch.slot.center_point",
 diff --git a/crates/ui-egui/src/context_menu.rs b/crates/ui-egui/src/context_menu.rs
-index 17e0e2f0..ce1fc7db 100644
+index 17e0e2f0..9386ee92 100644
 --- a/crates/ui-egui/src/context_menu.rs
 +++ b/crates/ui-egui/src/context_menu.rs
 @@ -270,6 +270,7 @@ pub struct MenuState {
@@ -895,12 +970,13 @@ index 17e0e2f0..ce1fc7db 100644
      /// Where the viewport menu opened and the keys held at that click (Select Other adds with
      /// them).
      opened: Option<(Pos2, crate::tool_modifiers::Held)>,
-@@ -892,6 +893,16 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
+@@ -892,6 +893,17 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
          v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
          v.push(Item::sep());
      }
 +    let ink = crate::grease_pencil::selected_strokes(app).is_some();
 +    if ink {
++        v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
 +        v.push(cmd(app, crate::grease_pencil::SCALE, "Scale"));
 +        v.push(cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"));
 +        if let Some(sketch) = app.menu.ink_sketch.or_else(|| sel_sketch(app)) {
@@ -912,16 +988,30 @@ index 17e0e2f0..ce1fc7db 100644
      if app.session.active_sketch.is_some() {
          v.extend(sketch_entity_items(app));
          v.push(Item::sep());
-@@ -918,7 +929,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
+@@ -918,7 +930,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
          v.push(Item::sep());
      }
      if let Some(sketch) = sel_sketch(app).filter(|_| !solid) {
 -        v.extend(sketch_items(app, sketch));
-+        v.extend(sketch_items(app, sketch).into_iter().filter(|item| !ink || !matches!(item.id.as_str(), "ui.enterGreasePencil" | "ui.delete")));
++        v.extend(
++            sketch_items(app, sketch)
++                .into_iter()
++                .filter(|item| !ink || !matches!(item.id.as_str(), "ui.copy" | "ui.enterGreasePencil" | "ui.delete")),
++        );
      } else if has(|s| matches!(s, Sel::Face { .. })) {
          let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
          let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
-@@ -1121,6 +1132,10 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
+@@ -1013,6 +1029,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
+             }
+             None => v.push(sketch),
+         }
++        if !app.copied_ink.is_empty() {
++            v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V"));
++        }
+         v.push(Item::sep());
+         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
+         v.push(act("ui.nav", "Zoom", "zoom").with(json!({ "mode": "zoom" })));
+@@ -1121,6 +1140,10 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
      v
  }
  
@@ -932,7 +1022,7 @@ index 17e0e2f0..ce1fc7db 100644
  fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
      let visible = crate::browser::sketch_visible(app, id);
      let profiles = !app.session.visibility.hidden_profiles.contains(&id);
-@@ -1154,6 +1169,7 @@ fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
+@@ -1154,6 +1177,7 @@ fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
          act("ui.extrudeSketch", "Extrude", "extrude").key("E").with(json!({ "sketch": id })).on(has_profiles && !editing),
          Item::sep(),
          rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
@@ -940,7 +1030,7 @@ index 17e0e2f0..ce1fc7db 100644
          rule.one(act("ui.redefineSketch", "Redefine Sketch Plane", "plane").with(json!({ "sketch": id }))),
          replace_sketch_item(app, id).on(!editing),
          act("ui.exportDxf", "Export DXF…", "export").with(json!({ "sketch": id })),
-@@ -2353,6 +2369,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
+@@ -2353,6 +2377,14 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                  app.edit_sketch(id);
              }
          }
@@ -955,7 +1045,7 @@ index 17e0e2f0..ce1fc7db 100644
          "ui.redefineSketch" => {
              if let Some(id) = id_of(&p, "sketch") {
                  crate::browser::redefine_sketch(app, id);
-@@ -3024,33 +3048,35 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
+@@ -3024,33 +3056,35 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
      let before = app.session.selection.clone();
      app.menu.over_geometry = app.viewport.hover.is_some();
      app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
@@ -1138,12 +1228,86 @@ index 2acea296..18344a64 100644
      (0..3).flat_map(|r| (0..4).map(move |c| m[c][r])).collect()
  }
  
+diff --git a/crates/ui-egui/src/edit_clipboard.rs b/crates/ui-egui/src/edit_clipboard.rs
+index 09216f09..f962dad6 100644
+--- a/crates/ui-egui/src/edit_clipboard.rs
++++ b/crates/ui-egui/src/edit_clipboard.rs
+@@ -95,6 +95,9 @@ fn copying_design(app: &SolveApp) -> bool {
+ 
+ /// Is there something Copy would copy?
+ pub fn something_to_copy(app: &SolveApp) -> bool {
++    if crate::grease_pencil::selected_strokes(app).is_some() {
++        return true;
++    }
+     if app.session.active_sketch.is_some() {
+         !sketch_selection(app).is_empty()
+     } else {
+@@ -119,7 +122,7 @@ fn foreign_sketch(app: &SolveApp) -> Option<&solidcraft_engine::cmd::sketch_clip
+ /// Is there sketch geometry to paste into the active sketch: this design's, or another's copied
+ /// last?
+ pub fn can_paste_sketch(app: &SolveApp) -> bool {
+-    app.session.sketch_clipboard.is_some() || foreign_sketch(app).is_some()
++    !app.copied_ink.is_empty() || app.session.sketch_clipboard.is_some() || foreign_sketch(app).is_some()
+ }
+ 
+ /// Bodies another design copied or cut last: they paste here as imported bodies.
+@@ -141,6 +144,9 @@ pub(crate) fn drop_stale(app: &mut SolveApp) {
+ 
+ /// Is there something Paste would paste here?
+ pub fn can_paste(app: &SolveApp) -> bool {
++    if !app.copied_ink.is_empty() {
++        return true;
++    }
+     if app.session.active_sketch.is_some() {
+         can_paste_sketch(app)
+     } else if app.linked_design_clipboard.is_some() {
+@@ -229,6 +235,9 @@ pub fn paste_into_group(app: &mut SolveApp, at: Option<Pos2>, into: Option<(u64,
+ /// Is there something Paste would paste into `component` (a component's menu)? Copied components
+ /// never go inside themselves or what they hold.
+ pub fn can_paste_into(app: &SolveApp, component: u64) -> bool {
++    if !app.copied_ink.is_empty() {
++        return false;
++    }
+     let placements = if pasting_components(app) {
+         &app.copied_placements
+     } else if app.session.clipboard.is_empty() && app.linked_design_clipboard.is_none() && !app.cut.placements.is_empty() {
+@@ -258,6 +267,7 @@ fn replace_clipboard(app: &mut SolveApp) {
+     app.own_clipboard_stamp = app.clipboard_stamp;
+     app.foreign_copy = None;
+     app.foreign_sketch_clip = None;
++    app.copied_ink.clear();
+     app.copied_bodies.clear();
+     app.copied_placements.clear();
+     app.cut = CutSet::default();
+@@ -296,6 +306,12 @@ pub fn copy_design(app: &mut SolveApp) -> bool {
+ 
+ /// Copy the selection: sketch geometry in a sketch, otherwise timeline features.
+ pub fn copy(app: &mut SolveApp) -> bool {
++    if let Some(strokes) = crate::grease_pencil::copy_strokes(app) {
++        clear_clipboard(app);
++        app.copied_ink = strokes;
++        leave_text(app, "SolidCraft Grease Pencil strokes".into());
++        return true;
++    }
+     if copying_design(app) {
+         return copy_design(app);
+     }
+@@ -514,6 +530,9 @@ pub fn paste_as(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool) -> bool {
+ /// [`paste_as`], copied bodies and components going into `into` (a component and the placement
+ /// of it to place them by: a component's menu) instead of the active component.
+ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Option<(u64, Vec<u64>)>) -> bool {
++    if !app.copied_ink.is_empty() && into.is_none() {
++        return crate::grease_pencil::paste_strokes(app, at);
++    }
+     let into = into.unwrap_or_else(|| {
+         let active = app.session.active_component;
+         (active, app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(active)))
 diff --git a/crates/ui-egui/src/grease_pencil.rs b/crates/ui-egui/src/grease_pencil.rs
 new file mode 100644
-index 00000000..422e3386
+index 00000000..9d663387
 --- /dev/null
 +++ b/crates/ui-egui/src/grease_pencil.rs
-@@ -0,0 +1,787 @@
+@@ -0,0 +1,832 @@
 +use std::{
 +    collections::{BTreeMap, BTreeSet},
 +    ops::RangeInclusive,
@@ -1153,7 +1317,8 @@ index 00000000..422e3386
 +use serde_json::{Value, json};
 +use solidcore_record::{Plane, Vec3};
 +use solidcraft_engine::geom::prelude::*;
-+use solidcraft_engine::sketch::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS};
++use solidcraft_engine::schema::sketch_3d::CopiedInk;
++use solidcraft_engine::sketch::MAX_FIT_POINTS;
 +use solidcraft_engine::{
 +    Sel,
 +    doc::{Mat, ModelState},
@@ -1184,19 +1349,12 @@ index 00000000..422e3386
 +    })
 +}
 +
-+#[derive(Clone, Debug)]
++#[derive(Clone, Debug, Default)]
 +pub(crate) struct Brush {
-+    pub(crate) diameter: f64,
 +    erase: Option<BTreeSet<String>>,
 +    pub(crate) picking_color: bool,
 +    stroke: Option<Freehand>,
 +    depth: Option<Depth>,
-+}
-+
-+impl Default for Brush {
-+    fn default() -> Self {
-+        Self { diameter: DEFAULT_INK_DIAMETER, erase: None, picking_color: false, stroke: None, depth: None }
-+    }
 +}
 +
 +#[derive(Clone, Debug)]
@@ -1405,7 +1563,7 @@ index 00000000..422e3386
 +        }
 +        return;
 +    }
-+    let diameter = tool.brush.diameter;
++    let diameter = app.ink_diameter;
 +    let color = app.ink_color;
 +    if tool.brush.picking_color {
 +        if let Some((color, diameter)) = sample_style(app, ui, proj, inside)
@@ -1413,7 +1571,7 @@ index 00000000..422e3386
 +        {
 +            app.ink_color = Some(color);
 +            if let Some(diameter) = diameter {
-+                tool.brush.diameter = diameter;
++                app.ink_diameter = diameter;
 +            }
 +            tool.brush.picking_color = false;
 +        }
@@ -1754,6 +1912,57 @@ index 00000000..422e3386
 +        .collect()
 +}
 +
++pub(crate) fn copy_strokes(app: &SolveApp) -> Option<Vec<CopiedInk>> {
++    app.session.selection.first()?;
++    let world = crate::open_meshing::shown_world(app);
++    app.session
++        .selection
++        .iter()
++        .map(|sel| {
++            let (_, wire) = selected_ink(&world, sel)?;
++            Some(CopiedInk { points: wire.fit.iter().map(|p| [p.x, p.y, p.z]).collect(), diameter: wire.ink_diameter?, color: wire.ink_color })
++        })
++        .collect()
++}
++
++pub(crate) fn paste_strokes(app: &mut SolveApp, at: Option<Pos2>) -> bool {
++    let center = app
++        .copied_ink
++        .iter()
++        .flat_map(|stroke| stroke.points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)))
++        .collect::<solidcraft_engine::geom::Aabb3>()
++        .center();
++    let (x, y, _) = app.cam.basis();
++    let half_point = *width_range(app).start();
++    let by = at
++        .zip(app.viewport.rect)
++        .and_then(|(point, rect)| {
++            if !rect.contains(point) || crate::shell::covered(app, point) {
++                return None;
++            }
++            let proj = viewport::projection(app, rect);
++            let (origin, direction) = proj.ray(point);
++            let plane = Plane { origin: center, x, y };
++            let delta = plane.intersect_ray(origin, direction)? - center;
++            (delta.len2() > half_point * half_point).then_some(delta)
++        })
++        .unwrap_or((x - y) * (32.0 * half_point));
++    let strokes: Vec<_> = app
++        .copied_ink
++        .iter()
++        .cloned()
++        .map(|mut stroke| {
++            for point in &mut stroke.points {
++                point[0] += by.x;
++                point[1] += by.y;
++                point[2] += by.z;
++            }
++            stroke
++        })
++        .collect();
++    app.run("sketch.paste_ink", json!({"strokes": strokes})).is_ok()
++}
++
 +pub(crate) fn stroke_edit(app: &SolveApp) -> Option<&EditStroke> {
 +    let crate::dialogs::Kind::EditInk(edit) = &app.dialog.as_ref()?.kind else { return None };
 +    Some(edit)
@@ -1959,7 +2168,7 @@ index 81d6a355..fd50429e 100644
      if app.preferences.sketch_keys_only && here != Scope::Render {
          mine.or_else(|| enabled.iter().find(|id| runs_everywhere(id))).copied()
 diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
-index f9c247a8..f650bd2b 100644
+index f9c247a8..ad2211ab 100644
 --- a/crates/ui-egui/src/lib.rs
 +++ b/crates/ui-egui/src/lib.rs
 @@ -97,6 +97,7 @@ pub use solidcraft_ui_kit::frame;
@@ -1970,25 +2179,43 @@ index f9c247a8..f650bd2b 100644
  pub mod help;
  pub use solidcraft_ui_kit::history_bar;
  mod history_folds;
-@@ -762,6 +763,8 @@ pub struct SolveApp {
+@@ -762,6 +763,9 @@ pub struct SolveApp {
      pub render_workspace: render_workspace::State,
      pub drawing_workspace: drawing_workspace::State,
      pub tool: Option<tools::Tool>,
 +    pub(crate) ink_color: Option<[u8; 3]>,
++    pub(crate) ink_diameter: f64,
 +    pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
      pub dialog: Option<dialogs::Dialog>,
      /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
      pub(crate) snaps: dialogs_assembly::SnapMemo,
-@@ -1181,6 +1184,8 @@ impl SolveApp {
+@@ -859,6 +863,7 @@ pub struct SolveApp {
+     pub last_command: Option<(String, String)>,
+     /// Bodies copied with Copy (by name), pasted into the active component by Paste.
+     pub copied_bodies: Vec<String>,
++    pub(crate) copied_ink: Vec<solidcraft_engine::schema::sketch_3d::CopiedInk>,
+     /// Text a copy left for the system clipboard, written on the next frame (so a paste event
+     /// follows: the window system sends one only while the clipboard holds text).
+     pub(crate) clipboard_text: Option<String>,
+@@ -1181,6 +1186,9 @@ impl SolveApp {
              render_workspace,
              drawing_workspace: Default::default(),
              tool: None,
 +            ink_color: None,
++            ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
 +            ink_sketches: Default::default(),
              dialog: None,
              snaps: Default::default(),
              remembered_commands: Vec::new(),
-@@ -2460,6 +2465,7 @@ impl SolveApp {
+@@ -1230,6 +1238,7 @@ impl SolveApp {
+             apply_gate: None,
+             last_command: None,
+             copied_bodies: Vec::new(),
++            copied_ink: Vec::new(),
+             clipboard_text: None,
+             copied_placements: Vec::new(),
+             cut: Default::default(),
+@@ -2460,6 +2469,7 @@ impl SolveApp {
          // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
          // `logic`): build its hint in the user's language, not the thread default.
          let _language = solidcraft_ui_text::scope(&self.preferences.language);
@@ -1996,7 +2223,7 @@ index f9c247a8..f650bd2b 100644
          if solidcraft_engine::panels::commands::is_command(id) {
              if let Err(why) = self.run(id, json!({})) {
                  self.set_status(why, true);
-@@ -3114,6 +3120,18 @@ impl SolveApp {
+@@ -3114,6 +3124,18 @@ impl SolveApp {
              return;
          }
          if let Some(mut t) = tools::Tool::for_command(id) {
@@ -2015,7 +2242,7 @@ index f9c247a8..f650bd2b 100644
              t.classic = self.preferences.construction_line_classic;
              if t.classic && solidcraft_engine::cmd::construction_line_mode(id).is_some() {
                  // The classic switch starts at Construction, whatever the palette chose last.
-@@ -3176,7 +3194,9 @@ impl SolveApp {
+@@ -3176,7 +3198,9 @@ impl SolveApp {
              } else if tools::is_constraint_pick_tool(&t) && !self.session.selection.is_empty() {
                  let _ = self.session.execute("select.clear", &json!({}));
              }
@@ -2026,7 +2253,7 @@ index f9c247a8..f650bd2b 100644
                  let _ = self.session.execute("select.clear", &json!({}));
              }
              self.tool = Some(t);
-@@ -3425,6 +3445,10 @@ impl SolveApp {
+@@ -3425,6 +3449,10 @@ impl SolveApp {
      }
  
      pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
@@ -2037,7 +2264,7 @@ index f9c247a8..f650bd2b 100644
          let activate = |app: &mut Self| {
              if let Some((component, path)) = placement {
                  let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
-@@ -3463,7 +3487,9 @@ impl SolveApp {
+@@ -3463,7 +3491,9 @@ impl SolveApp {
          let opened_in = self.session.active_component;
          let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
          self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
@@ -2048,7 +2275,7 @@ index f9c247a8..f650bd2b 100644
      }
  
      /// Make a component active again, in the placement it was active in.
-@@ -3590,6 +3616,9 @@ impl SolveApp {
+@@ -3590,6 +3620,9 @@ impl SolveApp {
      }
  
      fn sketch_closed_in(&mut self, open: Option<u64>, owner: Option<u64>) {
@@ -2240,7 +2467,7 @@ index 26b03b84..4d6f1d88 100644
          "CPU styling bridge and GPU/picking cache must retain identical boundary parts"
      );
 diff --git a/crates/ui-egui/src/sketch_palette.rs b/crates/ui-egui/src/sketch_palette.rs
-index 7cf86e1b..e8a60fa2 100644
+index 7cf86e1b..0d19e18d 100644
 --- a/crates/ui-egui/src/sketch_palette.rs
 +++ b/crates/ui-egui/src/sketch_palette.rs
 @@ -372,6 +372,17 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
@@ -2269,7 +2496,7 @@ index 7cf86e1b..e8a60fa2 100644
 +    if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Freehand) {
 +        let done = crate::ui_kit::scope(ui, |ui| {
 +            let top = ui.cursor().top();
-+            crate::grease_pencil::width_slider(ui, &mut tool.brush.diameter, width_range);
++            crate::grease_pencil::width_slider(ui, &mut app.ink_diameter, width_range);
 +            if let Some(color) = crate::grease_pencil::color_picker(ui, app.ink_color, &mut tool.brush.picking_color) {
 +                app.ink_color = Some(color);
 +            }
@@ -3103,10 +3330,10 @@ index e95711e3..daecab7c 100644
      Section {
 diff --git a/crates/ui-egui/tests/scenarios/grease_pencil.json b/crates/ui-egui/tests/scenarios/grease_pencil.json
 new file mode 100644
-index 00000000..3251a2f7
+index 00000000..34bbea3f
 --- /dev/null
 +++ b/crates/ui-egui/tests/scenarios/grease_pencil.json
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,328 @@
 +[
 +  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
 +  {"start": "sketch.grease_pencil"},
@@ -3275,6 +3502,7 @@ index 00000000..3251a2f7
 +  {"call": "ui.camera", "params": {"target": [0, 0, 0], "distance": 120}},
 +  {"drag": [{"world": [-14, 28, 0]}, {"world": [-3, 33, 0]}]},
 +  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 0, "ink_color"], "value": [12, 120, 160]}}},
++  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 0, "ink_diameter"], "value": 2.25}}},
 +  {"widget": "Custom color"},
 +  {"expect": {"shown_handles": ["color:hex", "color:copy", "color:hue", "color:sv"], "hidden_handles": ["color:format:U8", "color:format:F"]}},
 +  {"click": {"handle": "color:hex"}},
@@ -3326,7 +3554,7 @@ index 00000000..3251a2f7
 +  {"click": {"world": [12, 8, 0]}, "shift": true},
 +  {"start": "solid.scale"},
 +  {"start": "ui.dialog_ok"},
-+  {"until": {"query": {"command": "sketch.inspect", "path": ["wires", 0, "ink_diameter"], "value": 2}}},
++  {"until": {"query": {"command": "sketch.inspect", "path": ["wires", 0, "ink_diameter"], "value": 4.5}}},
 +  {"call": "engine.execute", "params": {"command": "edit.undo"}},
 +  {"click": {"world": [12, -6, 0]}},
 +  {"click": {"world": [12, 8, 0]}, "shift": true},
@@ -3390,7 +3618,49 @@ index 00000000..3251a2f7
 +  {"expect": {"sketching": true, "tool": null}},
 +  {"key": "Escape"},
 +  {"expect": {"sketching": false, "tool": null}},
-+  {"expect": {"shown_handles": ["row:Sketch1"]}}
++  {"expect": {"shown_handles": ["row:Sketch1"]}},
++  {"call": "engine.execute", "params": {"command": "file.new"}},
++  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"name": "Stroke originals", "plane": "XY"}}},
++  {"call": "engine.execute", "params": {"command": "sketch.grease_pencil", "params": {"points": [[-12, -8, 6], [12, -8, 6]], "diameter": 2.25, "color": [220, 70, 30]}}},
++  {"call": "engine.execute", "params": {"command": "sketch.grease_pencil", "params": {"points": [[-9, 8, 11], [9, 8, 11]], "diameter": 3.75, "color": [59, 130, 246]}}},
++  {"call": "ui.view", "params": {"view": "top"}},
++  {"call": "ui.camera", "params": {"target": [0, 0, 0], "distance": 120}},
++  {"click": {"world": [-6, -8, 6]}},
++  {"expect": {"selection": 1}},
++  {"key": "C", "cmd": true, "ctrl": true},
++  {"move": {"world": [24, -24, 6]}},
++  {"key": "V", "cmd": true, "ctrl": true},
++  {"expect": {"selection": 1, "query": {"command": "sketch.inspect", "path": ["wires", 2, "start", 0], "value": 12}}},
++  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 2, "start", 1], "value": -24}}},
++  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 2, "ink_diameter"], "value": 2.25}}},
++  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 2, "ink_color"], "value": [220, 70, 30]}}},
++  {"call": "engine.execute", "params": {"command": "edit.undo"}},
++  {"expect": {"query": {"command": "sketch.inspect", "path": ["wires", 2], "value": null}}},
++  {"start": "sketch.finish"},
++  {"call": "ui.view", "params": {"view": "top"}},
++  {"call": "ui.camera", "params": {"target": [0, 0, 0], "distance": 120}},
++  {"click": {"world": [-6, -8, 6]}},
++  {"click": {"world": [6, 8, 11]}, "shift": true},
++  {"click": {"world": [-6, -8, 6]}, "button": "right"},
++  {"expect": {"selection": 2, "shown_handles": ["menu:ui.copy"]}},
++  {"click": {"handle": "menu:ui.copy"}},
++  {"click": {"world": [25, 24, 8.5]}, "button": "right"},
++  {"click": {"handle": "menu:ui.paste"}},
++  {"expect": {"selection": 2, "sketching": false}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 0, "start", 0], "value": 13}}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 0, "start", 1], "value": 16}}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 1, "start", 0], "value": 16}}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 1, "start", 1], "value": 32}}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 1, "ink_diameter"], "value": 3.75}}},
++  {"expect": {"query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 1, "ink_color"], "value": [59, 130, 246]}}},
++  {"call": "engine.execute", "params": {"command": "edit.undo"}},
++  {"expect": {"hidden_handles": ["row:Sketch1"], "shown_handles": ["row:Stroke originals"]}},
++  {"call": "engine.execute", "params": {"command": "file.new"}},
++  {"call": "ui.view", "params": {"view": "top"}},
++  {"call": "ui.camera", "params": {"target": [0, 0, 0], "distance": 120}},
++  {"move": {"world": [25, 24, 8.5]}},
++  {"key": "V", "cmd": true, "ctrl": true},
++  {"expect": {"selection": 2, "query": {"command": "sketch.inspect", "params": {"sketch": "Sketch1"}, "path": ["wires", 1, "ink_diameter"], "value": 3.75}}}
 +]
 diff --git a/crates/ui-kit/src/color.rs b/crates/ui-kit/src/color.rs
 index ec16aed6..4b559515 100644

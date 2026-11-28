@@ -75,6 +75,31 @@ pub struct GreasePencilParams {
     pub color: Option<[u8; 3]>,
 }
 
+/// A copied stroke in world coordinates, independent of its source sketch.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopiedInk {
+    #[schemars(length(min = 2, max = 500))]
+    pub points: Vec<[f64; 3]>,
+    #[schemars(range(min = 1e-9, max = 1e9))]
+    pub diameter: f64,
+    pub color: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasteInkParams {
+    #[schemars(length(min = 1, max = 10000))]
+    pub strokes: Vec<CopiedInk>,
+    pub sketch: Option<SketchTarget>,
+}
+
+#[derive(Debug, serde::Serialize, JsonSchema)]
+pub struct PasteInkResult {
+    pub sketch: u64,
+    pub strokes: Vec<String>,
+}
+
 /// Translate one or more finished Grease Pencil strokes in world coordinates.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]

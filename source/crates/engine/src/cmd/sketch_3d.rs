@@ -23,7 +23,7 @@ use crate::schema::sketch::Constrained;
 use crate::schema::sketch_3d::{
     AlongAxisParams, AlongAxisResult, Arc3dParams, AxisName, ControlSpline3dParams, Curves3dResult, EditInkParams, EraseInkParams,
     GreasePencilParams, InkEditResult, Line3dParams, Move3dParams, Move3dResult, MoveInkParams, OnPlaneParams, OnPlaneResult, POINT3_MUST,
-    Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams, point3_coordinates,
+    PasteInkParams, PasteInkResult, Point3dParams, Point3dResult, ScaleInkParams, Spline3dParams, point3_coordinates,
 };
 use crate::schema::sketch_dimension::DimensionResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -46,6 +46,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GREASE_PENCIL_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params("points: [[x,y,z]…] world fit points in mm; diameter?: brush diameter in mm (default 1); color?: sRGB bytes [r,g,b]; sketch?: id or name (default: active). Adds one freehand stroke and enables 3D Sketch."),
+    CommandSpec::new("sketch.paste_ink", "Paste Strokes", crate::checked!("sketch.paste_ink", paste_ink))
+        .icon("paste")
+        .contract(&TypedContract::<PasteInkParams>::new())
+        .output(output_schema_for::<PasteInkResult>)
+        .params("strokes: [{points: world fit points in mm, diameter: width in mm, color?: sRGB bytes}]; sketch?: target (default: active sketch, or a new sketch). Pastes and selects the strokes in one undo step."),
     CommandSpec::new("sketch.erase_ink", "Grease Eraser", crate::checked!("sketch.erase_ink", erase_ink))
         .icon("delete")
         .key("Shift+G")
@@ -290,12 +295,7 @@ fn grease_pencil(s: &mut Session, p: &Value) -> Result<Value> {
     let points = points3(s, cmd, &inputs, &inverse)?;
     let fitted: Vec<_> = points.iter().map(|(point, _)| *point).collect();
     let ((id, constraints), info) = edit(s, p, cmd, false, |sk, _| {
-        let id = sk.add_drawn_wire_in(&fitted, WireSpace::Component)?;
-        sk.view.three_d = true;
-        if let Some(wire) = sk.wires.last_mut() {
-            wire.ink_diameter = Some(diameter);
-            wire.ink_color = color;
-        }
+        let id = add_ink(sk, &fitted, diameter, color)?;
         // Ink has no automatic joints. Only positions explicitly set by expressions are held.
         let held: Vec<_> = points
             .into_iter()
@@ -306,6 +306,55 @@ fn grease_pencil(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((id, constraints))
     })?;
     reply(cmd, Curves3dResult { curves: vec![id], sketch: info, constraints, created: None, param_warnings: Vec::new() })
+}
+
+fn add_ink(sketch: &mut solidcraft_sketch::Sketch, points: &[Vec3], diameter: f64, color: Option<[u8; 3]>) -> Result<String> {
+    let id = sketch.add_drawn_wire_in(points, WireSpace::Component)?;
+    sketch.view.three_d = true;
+    if let Some(wire) = sketch.wires.last_mut() {
+        wire.ink_diameter = Some(diameter);
+        wire.ink_color = color;
+    }
+    Ok(id)
+}
+
+fn paste_ink(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.paste_ink";
+    let params: PasteInkParams = serde_json::from_value(p.clone()).map_err(|err| bad(cmd, err.to_string()))?;
+    let existing = if params.sketch.is_some() || s.active_sketch.is_some() { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let (mut sketch, inverse) = if let Some(id) = existing {
+        (sketch_store::read(&s.doc, id)?.clone(), inverse_owner_frame(s, p, cmd)?)
+    } else {
+        let inverse =
+            solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "the component placement is not invertible"))?;
+        (solidcraft_sketch::Sketch::new(), inverse)
+    };
+    if !(1..=crate::params::MAX_STRING_LIST).contains(&params.strokes.len()) {
+        return Err(bad(cmd, "give at least one stroke"));
+    }
+    let mut strokes = Vec::with_capacity(params.strokes.len());
+    for stroke in params.strokes {
+        if !(2..=solidcraft_sketch::MAX_FIT_POINTS).contains(&stroke.points.len()) || !(1e-9..=1e9).contains(&stroke.diameter) {
+            return Err(bad(cmd, "a stroke needs 2 to 500 points and a valid diameter"));
+        }
+        let points: Vec<_> = stroke.points.iter().map(|&[x, y, z]| solidcraft_doc::apply_point(&inverse, Vec3::new(x, y, z))).collect();
+        strokes.push(add_ink(&mut sketch, &points, stroke.diameter, stroke.color)?);
+    }
+    let sketch = if let Some(id) = existing {
+        sketch_store::write(s.doc_mut(), id, sketch)?;
+        id
+    } else {
+        let plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
+        let component = s.active_component;
+        let feature = solidcraft_doc::FeatureKind::Sketch { plane, sketch };
+        let id = s.doc_mut().add_feature(feature, None)?;
+        if let Some(feature) = s.doc_mut().feature_mut(id) {
+            feature.component = component;
+        }
+        id
+    };
+    s.selection = strokes.iter().map(|id| crate::Sel::ExternalSketchCurve { sketch, id: id.clone() }).collect();
+    reply(cmd, PasteInkResult { sketch, strokes })
 }
 
 fn move_ink(s: &mut Session, p: &Value) -> Result<Value> {

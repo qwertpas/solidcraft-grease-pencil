@@ -7,7 +7,8 @@ use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
 use serde_json::{Value, json};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::sketch::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS};
+use solidcraft_engine::schema::sketch_3d::CopiedInk;
+use solidcraft_engine::sketch::MAX_FIT_POINTS;
 use solidcraft_engine::{
     Sel,
     doc::{Mat, ModelState},
@@ -38,19 +39,12 @@ pub(crate) fn editing(app: &SolveApp) -> bool {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Brush {
-    pub(crate) diameter: f64,
     erase: Option<BTreeSet<String>>,
     pub(crate) picking_color: bool,
     stroke: Option<Freehand>,
     depth: Option<Depth>,
-}
-
-impl Default for Brush {
-    fn default() -> Self {
-        Self { diameter: DEFAULT_INK_DIAMETER, erase: None, picking_color: false, stroke: None, depth: None }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -259,7 +253,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         }
         return;
     }
-    let diameter = tool.brush.diameter;
+    let diameter = app.ink_diameter;
     let color = app.ink_color;
     if tool.brush.picking_color {
         if let Some((color, diameter)) = sample_style(app, ui, proj, inside)
@@ -267,7 +261,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         {
             app.ink_color = Some(color);
             if let Some(diameter) = diameter {
-                tool.brush.diameter = diameter;
+                app.ink_diameter = diameter;
             }
             tool.brush.picking_color = false;
         }
@@ -606,6 +600,57 @@ pub(crate) fn selected_strokes(app: &SolveApp) -> Option<Vec<serde_json::Value>>
             Some(json!({"sketch": sketch, "wire": wire.id}))
         })
         .collect()
+}
+
+pub(crate) fn copy_strokes(app: &SolveApp) -> Option<Vec<CopiedInk>> {
+    app.session.selection.first()?;
+    let world = crate::open_meshing::shown_world(app);
+    app.session
+        .selection
+        .iter()
+        .map(|sel| {
+            let (_, wire) = selected_ink(&world, sel)?;
+            Some(CopiedInk { points: wire.fit.iter().map(|p| [p.x, p.y, p.z]).collect(), diameter: wire.ink_diameter?, color: wire.ink_color })
+        })
+        .collect()
+}
+
+pub(crate) fn paste_strokes(app: &mut SolveApp, at: Option<Pos2>) -> bool {
+    let center = app
+        .copied_ink
+        .iter()
+        .flat_map(|stroke| stroke.points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)))
+        .collect::<solidcraft_engine::geom::Aabb3>()
+        .center();
+    let (x, y, _) = app.cam.basis();
+    let half_point = *width_range(app).start();
+    let by = at
+        .zip(app.viewport.rect)
+        .and_then(|(point, rect)| {
+            if !rect.contains(point) || crate::shell::covered(app, point) {
+                return None;
+            }
+            let proj = viewport::projection(app, rect);
+            let (origin, direction) = proj.ray(point);
+            let plane = Plane { origin: center, x, y };
+            let delta = plane.intersect_ray(origin, direction)? - center;
+            (delta.len2() > half_point * half_point).then_some(delta)
+        })
+        .unwrap_or((x - y) * (32.0 * half_point));
+    let strokes: Vec<_> = app
+        .copied_ink
+        .iter()
+        .cloned()
+        .map(|mut stroke| {
+            for point in &mut stroke.points {
+                point[0] += by.x;
+                point[1] += by.y;
+                point[2] += by.z;
+            }
+            stroke
+        })
+        .collect();
+    app.run("sketch.paste_ink", json!({"strokes": strokes})).is_ok()
 }
 
 pub(crate) fn stroke_edit(app: &SolveApp) -> Option<&EditStroke> {

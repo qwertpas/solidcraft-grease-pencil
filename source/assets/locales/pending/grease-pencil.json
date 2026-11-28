@@ -3,6 +3,7 @@
     "cmd.sketch.edit_ink": "Edit Stroke",
     "cmd.sketch.erase_ink": "Grease Eraser",
     "cmd.sketch.grease_pencil": "Grease Pencil",
+    "cmd.sketch.paste_ink": "Paste Strokes",
     "cmd.sketch.scale_ink": "Scale Strokes",
     "help.sketch.grease_pencil": "Draw freehand strokes in 3D. Hover over a body or stroke to set the drawing depth.",
     "help.sketch.scale_ink": "Scale the selected Grease Pencil strokes uniformly around their center.",

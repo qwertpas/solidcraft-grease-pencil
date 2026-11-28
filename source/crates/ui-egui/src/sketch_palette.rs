@@ -416,7 +416,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Freehand) {
         let done = crate::ui_kit::scope(ui, |ui| {
             let top = ui.cursor().top();
-            crate::grease_pencil::width_slider(ui, &mut tool.brush.diameter, width_range);
+            crate::grease_pencil::width_slider(ui, &mut app.ink_diameter, width_range);
             if let Some(color) = crate::grease_pencil::color_picker(ui, app.ink_color, &mut tool.brush.picking_color) {
                 app.ink_color = Some(color);
             }

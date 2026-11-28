@@ -895,6 +895,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     }
     let ink = crate::grease_pencil::selected_strokes(app).is_some();
     if ink {
+        v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
         v.push(cmd(app, crate::grease_pencil::SCALE, "Scale"));
         v.push(cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"));
         if let Some(sketch) = app.menu.ink_sketch.or_else(|| sel_sketch(app)) {
@@ -929,7 +930,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if let Some(sketch) = sel_sketch(app).filter(|_| !solid) {
-        v.extend(sketch_items(app, sketch).into_iter().filter(|item| !ink || !matches!(item.id.as_str(), "ui.enterGreasePencil" | "ui.delete")));
+        v.extend(
+            sketch_items(app, sketch)
+                .into_iter()
+                .filter(|item| !ink || !matches!(item.id.as_str(), "ui.copy" | "ui.enterGreasePencil" | "ui.delete")),
+        );
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
@@ -1023,6 +1028,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 v.push(act("ui.lookAt", "Look At", "lookat").with(json!({ "plane": plane })));
             }
             None => v.push(sketch),
+        }
+        if !app.copied_ink.is_empty() {
+            v.push(act("ui.paste", "Paste", "paste").key("Ctrl+V"));
         }
         v.push(Item::sep());
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
