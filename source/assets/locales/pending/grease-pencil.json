@@ -1,0 +1,15 @@
+{
+  "en": {
+    "cmd.sketch.grease_pencil": "Grease Pencil",
+    "cmd.sketch.scale_ink": "Scale Strokes",
+    "help.sketch.grease_pencil": "Draw freehand strokes in 3D. Hover over a body or stroke to set the drawing depth.",
+    "help.sketch.scale_ink": "Scale the selected Grease Pencil strokes uniformly around their center.",
+    "sketch.grease_pencil.black": "Black",
+    "sketch.grease_pencil.custom_color": "Custom color",
+    "sketch.grease_pencil.done": "Done",
+    "sketch.grease_pencil.eyedropper": "Pick color from the model",
+    "sketch.grease_pencil.white": "White",
+    "sketch.grease_pencil.yellow": "Yellow",
+    "sketch.hint.grease_pencil": "Hover over a body or stroke to set depth. Esc to finish."
+  }
+}
