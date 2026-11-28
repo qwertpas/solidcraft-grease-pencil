@@ -10,6 +10,8 @@ Keyboard shortcut: **G**
 
 Drag while holding Option/Alt to rotate objects and drawings. 
 
+I believe this could also be an efficient way to prompt agents to edit the CAD in a particular way. There could also be an automatic tool that for example, turns a freehand drawing into a closed shape or cutout.
+
 
 ## How can I get this?
 Point your agent to this repository to have it apply the changes to your version of SolidCraft.
@@ -24,4 +26,3 @@ git apply --check ../grease-pencil-v0.49.1.patch
 git apply ../grease-pencil-v0.49.1.patch
 cargo build --locked --release -p solidcraft
 ```
-
