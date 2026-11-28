@@ -1157,6 +1157,17 @@ fn selected_ink<'a>(app: &'a SolveApp, world: &'a solidcraft_engine::doc::ModelS
     })
 }
 
+pub(crate) fn selected_ink_sketches<'a>(app: &'a SolveApp, world: &'a solidcraft_engine::doc::ModelState) -> impl Iterator<Item = u64> + 'a {
+    app.session.selection.iter().filter_map(move |item| {
+        let Sel::Feature { id } = *item else { return None };
+        world.sketch(id)?.sketch.wires.iter().any(|wire| wire.ink_diameter.is_some()).then_some(id)
+    })
+}
+
+pub(crate) fn ink_frames(frames: &[Mat], selected: bool) -> &[Mat] {
+    if frames.is_empty() && selected { std::slice::from_ref(&solidcraft_engine::doc::IDENTITY) } else { frames }
+}
+
 fn hovered_ink(app: &SolveApp) -> Option<(u64, &str, &Mat)> {
     let Hit::SketchCurve { sketch, id, .. } = app.viewport.hover.as_ref()? else { return None };
     Some((*sketch, id, app.viewport.ink_hover_frame.as_ref()?))
@@ -1174,6 +1185,9 @@ fn sketch_scene_key(app: &SolveApp, proj: &Proj) -> u64 {
     let world = crate::open_meshing::shown_world(app);
     for stroke in selected_ink(app, &world) {
         stroke.hash(&mut h);
+    }
+    for sketch in selected_ink_sketches(app, &world) {
+        sketch.hash(&mut h);
     }
     hovered_ink(app).map(|(sketch, id, frame)| (sketch, id, frame.map(|col| col.map(f64::to_bits)))).hash(&mut h);
     if let Some(edit) = crate::grease_pencil::stroke_edit(app) {
@@ -3530,13 +3544,14 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     // Each sketch where it is edited, if shown there (the identity), and on the other copies of
     // its part that are shown.
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
+    let ink_sketches: std::collections::BTreeSet<_> = selected_ink_sketches(app, &st).collect();
     let shown: Vec<(u64, &solidcraft_engine::doc::SolvedSketch, bool, Vec<solidcraft_engine::doc::Mat>)> = st
         .sketches
         .iter()
         .filter_map(|ss| {
             let sid = ss.feature;
             let frames = sketch_frames(app, &st, sid, own.contains(&sid));
-            (!frames.is_empty()).then(|| {
+            (!frames.is_empty() || ink_sketches.contains(&sid)).then(|| {
                 let ss = typed.as_ref().filter(|_| crate::sketch_view::active_sketch(app) == Some(sid)).and_then(|t| t.sketch(sid)).unwrap_or(ss);
                 (sid, ss, false, frames)
             })
@@ -3549,9 +3564,50 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let ink_edit = crate::grease_pencil::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
         let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
+        let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        // Selecting a browser row reveals its ink even if the sketch's eye is off.
+        let sketch_selected = ink_sketches.contains(&sid);
+        let ink_frames = ink_frames(&frames, sketch_selected);
+        let moved = app.viewport.ink_move.as_ref().and_then(|drag| drag.strokes.get(&sid));
+        let erased = crate::grease_pencil::pending_erase(app).filter(|(sketch, _)| sid == *sketch).map(|(_, ids)| ids);
+        let ink = |scene: &mut GpuScene, halo: bool| {
+            for wire in &ss.sketch.wires {
+                let Some(diameter) = wire.ink_diameter else { continue };
+                if moved.is_some_and(|ids| ids.contains(&wire.id)) || erased.is_some_and(|ids| ids.contains(&wire.id)) {
+                    continue;
+                }
+                let preview = ink_edit.and_then(|edit| edit.preview(sid, wire));
+                let (diameter, ink) = preview.unwrap_or((diameter, wire.ink_color));
+                let selected = preview.is_none() && (sketch_selected || selected_ink.contains(&(sid, wire.id.as_str())));
+                let extra = if halo { SKETCH_HALO_WIDTH } else { 0.0 };
+                let width = crate::grease_pencil::render_width(proj, diameter, extra) * ppp;
+                for frame in ink_frames {
+                    let lit = selected || hovered_ink == Some((sid, wire.id.as_str(), frame));
+                    // Recolour the stroke itself. A wider pass at the same depth shows its caps.
+                    if halo && (lit || preview.is_some()) {
+                        continue;
+                    }
+                    let color = if lit {
+                        ink_highlight
+                    } else if halo {
+                        tk.sketch_halo
+                    } else {
+                        crate::grease_pencil::ink_color(ink)
+                    };
+                    let color = scene.color(c4(color));
+                    scene.ink_path(wire.pts.iter().map(|&point| at(frame, point)), color, width);
+                }
+            }
+        };
+        if app.preferences.sketch_halo && !active {
+            ink(&mut sc, true);
+        }
+        ink(&mut sc, false);
+        if frames.is_empty() {
+            continue;
+        }
         // A budget per sketch, so one large sketch leaves the next its curves (#6524).
         let mut uncached = crate::sketch_display::Uncached::default();
-        let active = crate::sketch_view::active_sketch(app) == Some(sid);
         // Sampled here, past the display cache: the open sketch as a typed value leaves it, or a
         // failed sketch no world state holds.
         let here = failed || (active && typed.is_some());
@@ -3631,41 +3687,6 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 }
             }
         }
-        let moved = app.viewport.ink_move.as_ref().and_then(|drag| drag.strokes.get(&sid));
-        let erased = crate::grease_pencil::pending_erase(app).filter(|(sketch, _)| sid == *sketch).map(|(_, ids)| ids);
-        let ink = |scene: &mut GpuScene, halo: bool| {
-            for wire in &ss.sketch.wires {
-                let Some(diameter) = wire.ink_diameter else { continue };
-                if moved.is_some_and(|ids| ids.contains(&wire.id)) || erased.is_some_and(|ids| ids.contains(&wire.id)) {
-                    continue;
-                }
-                let preview = ink_edit.and_then(|edit| edit.preview(sid, wire));
-                let (diameter, ink) = preview.unwrap_or((diameter, wire.ink_color));
-                let selected = preview.is_none() && selected_ink.contains(&(sid, wire.id.as_str()));
-                let extra = if halo { SKETCH_HALO_WIDTH } else { 0.0 };
-                let width = crate::grease_pencil::render_width(proj, diameter, extra) * ppp;
-                for frame in &frames {
-                    let lit = selected || hovered_ink == Some((sid, wire.id.as_str(), frame));
-                    // Recolour the stroke itself. A wider pass at the same depth shows its caps.
-                    if halo && (lit || preview.is_some()) {
-                        continue;
-                    }
-                    let color = if lit {
-                        ink_highlight
-                    } else if halo {
-                        tk.sketch_halo
-                    } else {
-                        crate::grease_pencil::ink_color(ink)
-                    };
-                    let color = scene.color(c4(color));
-                    scene.ink_path(wire.pts.iter().map(|&point| at(frame, point)), color, width);
-                }
-            }
-        };
-        if app.preferences.sketch_halo && !active {
-            ink(&mut sc, true);
-        }
-        ink(&mut sc, false);
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
@@ -6679,7 +6700,8 @@ fn highlight_key_with_projection(app: &SolveApp, projection: impl FnOnce() -> Pr
     // Neither changes the key of the cached world-space feedback block.
     let projected = selected.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
         || matches!(app.viewport.hover, Some(Hit::Profile { .. }))
-        || !selected_sketches(app, &selected).is_empty();
+        || !selected_sketches(app, &selected).is_empty()
+        || app.viewport.ink_move.is_some();
     let long_axes = app.preferences.origin_axes_across_view && !crate::render_workspace::active(app) && !origin_axes(app).is_empty();
     if projected || long_axes {
         crate::sketch_display::projection_key(&projection(), app.viewport.pixels_per_point()).hash(&mut h);
@@ -7283,7 +7305,8 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
     let projected = sel.iter().any(|s| matches!(s, Sel::Profile { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
         || matches!(hover, Some(Hit::Profile { .. }))
         || !sketches.is_empty()
-        || hover_sketch.is_some();
+        || hover_sketch.is_some()
+        || app.viewport.ink_move.is_some();
     if !projected
         && let Some(cached) = app.viewport.hover_block.lock().ok().and_then(|cache| {
             cache.as_ref().filter(|c| c.key == key && std::sync::Arc::ptr_eq(&c.state, &st) && std::sync::Arc::ptr_eq(&c.doc, &s.doc)).cloned()
@@ -7486,18 +7509,7 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                         }
                     }
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
-                    // A 3D sketch curve of that sketch.
-                    if let Some(diameter) = w.ink_diameter {
-                        if let Some(drag) = app.viewport.ink_move.as_ref().filter(|m| m.strokes.get(sketch).is_some_and(|ids| ids.contains(id))) {
-                            let color = feedback.color(c4(ink_highlight(&t)));
-                            let width = crate::grease_pencil::render_width(&proj, diameter, 0.0) * app.viewport.pixels_per_point();
-                            feedback.ink_path(
-                                w.pts.iter().map(|&point| solidcraft_engine::doc::apply_point(&drag.transform, point).to_f32()),
-                                color,
-                                width,
-                            );
-                        }
-                    } else {
+                    if w.ink_diameter.is_none() {
                         for q in w.pts.windows(2) {
                             feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
                         }
@@ -7518,6 +7530,23 @@ fn build_highlight_with_projection(app: &SolveApp, projection: impl FnOnce() -> 
                 }
             }
             _ => {}
+        }
+    }
+    // Drag feedback follows the recorded stroke group, including strokes selected through a sketch row.
+    if let Some(drag) = &app.viewport.ink_move {
+        let color = feedback.color(c4(ink_highlight(&t)));
+        let ppp = app.viewport.pixels_per_point();
+        for (&sketch, ids) in &drag.strokes {
+            let frames = sketch_frames(app, &st, sketch, solidcraft_engine::view::sketch_shown(s, sketch));
+            for &frame in ink_frames(&frames, true) {
+                let transform = solidcraft_engine::doc::mat_mul(&frame, &drag.transform);
+                for id in ids {
+                    let Some(wire) = crate::grease_pencil::ink_wire(&st, sketch, id) else { continue };
+                    let Some(diameter) = wire.ink_diameter else { continue };
+                    let width = crate::grease_pencil::render_width(&proj, diameter, 0.0) * ppp;
+                    feedback.ink_path(wire.pts.iter().map(|&point| solidcraft_engine::doc::apply_point(&transform, point).to_f32()), color, width);
+                }
+            }
         }
     }
     // A sketch picked in the Browser or the timeline: all its curves in their line types, over

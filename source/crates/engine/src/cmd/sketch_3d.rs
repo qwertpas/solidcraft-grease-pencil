@@ -347,7 +347,8 @@ fn paste_ink(s: &mut Session, p: &Value) -> Result<Value> {
         let plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
         let component = s.active_component;
         let feature = solidcraft_doc::FeatureKind::Sketch { plane, sketch };
-        let id = s.doc_mut().add_feature(feature, None)?;
+        let name = s.doc.unique_name("SketchGP");
+        let id = s.doc_mut().add_feature(feature, Some(&name))?;
         if let Some(feature) = s.doc_mut().feature_mut(id) {
             feature.component = component;
         }

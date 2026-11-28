@@ -3125,7 +3125,8 @@ impl SolveApp {
         }
         if let Some(mut t) = tools::Tool::for_command(id) {
             if id == grease_pencil::COMMAND && self.session.active_sketch.is_none() {
-                if let Err(error) = self.run("sketch.create", json!({"plane": "XY"})) {
+                let name = self.session.doc.unique_name("SketchGP");
+                if let Err(error) = self.run("sketch.create", json!({"plane": "XY", "name": name})) {
                     self.set_status(error, true);
                     self.restore_command_tab();
                     return;

@@ -894,14 +894,19 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     let ink = crate::grease_pencil::selected_strokes(app).is_some();
+    let ink_wires = ink && sel.iter().all(|s| matches!(s, Sel::ExternalSketchCurve { .. }));
     if ink {
-        v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
+        if ink_wires {
+            v.push(act("ui.copy", "Copy", "copy").key("Ctrl+C"));
+        }
         v.push(cmd(app, crate::grease_pencil::SCALE, "Scale"));
         v.push(cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"));
         if let Some(sketch) = app.menu.ink_sketch.or_else(|| sel_sketch(app)) {
             v.push(ink_item(app, sketch));
         }
-        v.push(act("ui.delete", "Delete", "delete").key("Del"));
+        if ink_wires {
+            v.push(act("ui.delete", "Delete", "delete").key("Del"));
+        }
         v.push(Item::sep());
     }
     if app.session.active_sketch.is_some() {
@@ -930,11 +935,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if let Some(sketch) = sel_sketch(app).filter(|_| !solid) {
-        v.extend(
-            sketch_items(app, sketch)
-                .into_iter()
-                .filter(|item| !ink || !matches!(item.id.as_str(), "ui.copy" | "ui.enterGreasePencil" | "ui.delete")),
-        );
+        v.extend(sketch_items(app, sketch).into_iter().filter(|item| {
+            !(ink && matches!(item.id.as_str(), crate::grease_pencil::EDIT | crate::grease_pencil::SCALE | "ui.enterGreasePencil"))
+                && !(ink_wires && matches!(item.id.as_str(), "ui.copy" | "ui.delete"))
+        }));
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
@@ -1203,6 +1207,9 @@ fn sketch_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
     ];
     items.retain(|item| parts || item.id != "component.move_sketches.to_parts");
+    if app.session.selection.contains(&Sel::Feature { id }) && crate::grease_pencil::selected_strokes(app).is_some() {
+        items.splice(0..0, [cmd(app, crate::grease_pencil::EDIT, "Edit Stroke"), cmd(app, crate::grease_pencil::SCALE, "Scale"), Item::sep()]);
+    }
     items
 }
 
@@ -3023,7 +3030,9 @@ fn pick_body(sel: &Sel) -> Option<&str> {
 /// own or through an occurrence: the menu is then about the bodies, and the right-click leaves
 /// the selection alone (#5849).
 fn in_selection(app: &SolveApp, sel: &Sel) -> bool {
-    context_target_selected(&app.session.selection, sel) || pick_body(sel).is_some_and(|body| crate::selection::holds_body(&app.session, body))
+    context_target_selected(&app.session.selection, sel)
+        || crate::grease_pencil::selected_by_sketch(app, sel)
+        || pick_body(sel).is_some_and(|body| crate::selection::holds_body(&app.session, body))
 }
 
 /// The browser took the right-click and opened its own menu: the app opens no menu of its own

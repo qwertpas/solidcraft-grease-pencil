@@ -95,7 +95,8 @@ fn copying_design(app: &SolveApp) -> bool {
 
 /// Is there something Copy would copy?
 pub fn something_to_copy(app: &SolveApp) -> bool {
-    if crate::grease_pencil::selected_strokes(app).is_some() {
+    if app.session.selection.iter().all(|sel| matches!(sel, Sel::ExternalSketchCurve { .. })) && crate::grease_pencil::selected_strokes(app).is_some()
+    {
         return true;
     }
     if app.session.active_sketch.is_some() {

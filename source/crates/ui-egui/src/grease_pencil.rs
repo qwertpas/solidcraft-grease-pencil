@@ -502,6 +502,8 @@ impl InkPickCache {
         session.visibility.shown_sketches.hash(&mut key);
         session.visibility.hidden_folders.hash(&mut key);
         session.visibility.hidden_occurrences.hash(&mut key);
+        let selected: BTreeSet<_> = viewport::selected_ink_sketches(app, world).collect();
+        selected.hash(&mut key);
         let key = key.finish();
         if self.key == key && self.world.as_ptr() == std::sync::Arc::as_ptr(world) {
             return;
@@ -515,7 +517,7 @@ impl InkPickCache {
             }
             let sketch = ss.feature;
             let frames = viewport::sketch_frames(app, world, sketch, solidcraft_engine::view::sketch_shown(session, sketch));
-            for frame in frames {
+            for &frame in viewport::ink_frames(&frames, selected.contains(&sketch)) {
                 for wire in &ss.sketch.wires {
                     let Some(diameter) = wire.ink_diameter else { continue };
                     let width = render_width(proj, diameter, 0.0);
@@ -587,19 +589,36 @@ pub(crate) fn nearby_ink(
     best.map(|(stroke, point)| (Hit::SketchCurve { sketch: stroke.sketch, id: stroke.wire.clone(), straight: stroke.straight, point }, stroke.frame))
 }
 
-pub(crate) fn selected_strokes(app: &SolveApp) -> Option<Vec<serde_json::Value>> {
-    if app.session.selection.is_empty() {
-        return None;
-    }
+pub(crate) fn selected_strokes(app: &SolveApp) -> Option<Vec<Value>> {
     let world = crate::open_meshing::shown_world(app);
-    app.session
-        .selection
-        .iter()
-        .map(|sel| {
-            let (sketch, wire) = selected_ink(&world, sel)?;
-            Some(json!({"sketch": sketch, "wire": wire.id}))
-        })
-        .collect()
+    Some(stroke_selection(app, &world)?.into_iter().map(|(sketch, wire)| json!({"sketch": sketch, "wire": wire.id})).collect())
+}
+
+fn stroke_selection<'a>(app: &SolveApp, world: &'a ModelState) -> Option<Vec<(u64, &'a Wire)>> {
+    let mut strokes = Vec::new();
+    let mut seen = BTreeSet::new();
+    for sel in &app.session.selection {
+        let mut wires = selection_wires(world, sel).peekable();
+        wires.peek()?;
+        strokes.extend(wires.filter(|(sketch, wire)| seen.insert((*sketch, wire.id.as_str()))));
+    }
+    (!strokes.is_empty()).then_some(strokes)
+}
+
+fn selection_wires<'a>(world: &'a ModelState, sel: &Sel) -> impl Iterator<Item = (u64, &'a Wire)> {
+    let (sketch, wires) = match sel {
+        Sel::Feature { id } => (*id, world.sketch(*id).map_or(&[][..], |ss| ss.sketch.wires.as_slice())),
+        Sel::ExternalSketchCurve { sketch, id } => (*sketch, ink_wire(world, *sketch, id).map_or(&[][..], std::slice::from_ref)),
+        _ => (0, &[][..]),
+    };
+    wires.iter().filter(|wire| wire.ink_diameter.is_some()).map(move |wire| (sketch, wire))
+}
+
+/// A stroke under the pointer is part of the selection when its sketch's row is picked.
+pub(crate) fn selected_by_sketch(app: &SolveApp, sel: &Sel) -> bool {
+    matches!(sel, Sel::ExternalSketchCurve { sketch, id }
+        if app.session.selection.contains(&Sel::Feature { id: *sketch })
+            && ink_wire(&crate::open_meshing::shown_world(app), *sketch, id).is_some())
 }
 
 pub(crate) fn copy_strokes(app: &SolveApp) -> Option<Vec<CopiedInk>> {
@@ -672,12 +691,12 @@ pub struct EditStroke {
 impl EditStroke {
     pub(crate) fn selected(app: &SolveApp) -> Option<Self> {
         let world = crate::open_meshing::shown_world(app);
-        let (_, first) = selected_ink(&world, app.session.selection.first()?)?;
+        let selection = stroke_selection(app, &world)?;
+        let (_, first) = selection.first().copied()?;
         let mut strokes = BTreeMap::<_, BTreeSet<_>>::new();
         let initial_width = first.ink_diameter?;
         let (mut min, mut max) = (initial_width, initial_width);
-        for sel in &app.session.selection {
-            let (sketch, wire) = selected_ink(&world, sel)?;
+        for (sketch, wire) in selection {
             let diameter = wire.ink_diameter?;
             min = min.min(diameter);
             max = max.max(diameter);
@@ -764,24 +783,21 @@ pub(crate) fn move_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Re
         return app.viewport.ink_move.take().is_some();
     }
     if response.drag_started_by(PointerButton::Primary)
-        && (rotating || app.session.selection.iter().any(|s| matches!(s, Sel::ExternalSketchCurve { .. })))
+        && (rotating || app.session.selection.iter().any(|s| matches!(s, Sel::ExternalSketchCurve { .. } | Sel::Feature { .. })))
         && let Some(pos) = ui.input(|i| i.pointer.press_origin()).filter(|p| proj.rect.contains(*p) && !crate::shell::covered(app, *p))
         && let Some((point, sel)) = stroke_at(app, proj, pos)
         && let Sel::ExternalSketchCurve { sketch, id } = &sel
     {
-        if rotating && !app.session.selection.contains(&sel) {
+        if rotating && !app.session.selection.contains(&sel) && !selected_by_sketch(app, &sel) {
             viewport::select(app, Some(sel.clone()), false, false);
         }
         let world = crate::open_meshing::shown_world(app);
         let mut strokes = BTreeMap::<_, BTreeSet<_>>::new();
         let mut bounds = Aabb3::EMPTY;
-        for sel in &app.session.selection {
-            if let Some((sketch, wire)) = selected_ink(&world, sel) {
-                strokes.entry(sketch).or_default().insert(wire.id.clone());
-                if rotating {
-                    for &point in &wire.pts {
-                        bounds.add(point);
-                    }
+        for (sketch, wire) in app.session.selection.iter().flat_map(|sel| selection_wires(&world, sel)) {
+            if strokes.entry(sketch).or_default().insert(wire.id.clone()) && rotating {
+                for &point in &wire.pts {
+                    bounds.add(point);
                 }
             }
         }
